@@ -105,7 +105,10 @@ fun RideIncomingDispatchOverlay(
         } ?: "Pasajero"
     }
     val passengerRatingText = remember(ride.passengerRating) {
-        ride.passengerRating?.let { String.format(Locale.US, "★ %.1f", it) } ?: "★ 4.9"
+        ride.passengerRating?.takeIf { it > 0.0 }?.let { String.format(Locale.US, "★ %.1f", it) } ?: "Nuevo"
+    }
+    val farePerKmText = remember(ride.priceOffer, ride.estimatedDistanceKm, ride.currency) {
+        RidePlaceVisualHelper.formatFarePerKm(ride.priceOffer, ride.estimatedDistanceKm, ride.currency)
     }
     val preferences = remember(ride.fareBreakdownJson) {
         RidePassengerPreferences.fromJson(ride.fareBreakdownJson)
@@ -252,7 +255,7 @@ fun RideIncomingDispatchOverlay(
                         )
                         Text(
                             passengerRatingText,
-                            color = Color(0xFFFFD700),
+                            color = if (passengerRatingText == "Nuevo") MeetColors.cyberCyan else Color(0xFFFFD700),
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp
                         )
@@ -363,15 +366,25 @@ fun RideIncomingDispatchOverlay(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
+                        farePerKmText?.let { rate ->
+                            Text(
+                                rate,
+                                color = MeetColors.neonGreen,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                        }
                     }
                 }
 
-                // Route summary: Pickup -> Destination
+                // Route summary: Pickup -> Destination (+ 1-tap Street View preview!)
+                val ctx = androidx.compose.ui.platform.LocalContext.current
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -386,8 +399,25 @@ fun RideIncomingDispatchOverlay(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (RidePlaceVisualHelper.isValidCoordinate(ride.pickupLatitude, ride.pickupLongitude)) {
+                            Surface(
+                                onClick = { openGoogleStreetView(ctx, ride.pickupLatitude, ride.pickupLongitude) },
+                                shape = RoundedCornerShape(8.dp),
+                                color = MeetColors.neonGreen.copy(alpha = 0.16f),
+                                border = BorderStroke(0.8.dp, MeetColors.neonGreen.copy(alpha = 0.65f)),
+                            ) {
+                                Text(
+                                    "Ver calle",
+                                    color = MeetColors.neonGreen,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
 
                     Row(

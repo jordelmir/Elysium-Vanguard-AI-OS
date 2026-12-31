@@ -69,6 +69,12 @@ import com.elysium369.meet.ui.components.ToastType
 import com.elysium369.meet.ui.components.ElysiumAnimatedDialog
 import com.elysium369.meet.ui.screens.ride.RideIncomingDispatchOverlay
 import com.elysium369.meet.ui.screens.ride.RideLostAndFoundDialog
+import com.elysium369.meet.ui.screens.ride.RidePlaceVisualHelper
+import com.elysium369.meet.ui.screens.ride.RidePlaceVisualPreviewCard
+import com.elysium369.meet.ui.screens.ride.RidePlaceVisualPreviewDialog
+import com.elysium369.meet.ui.screens.ride.copyTextToClipboard
+import com.elysium369.meet.ui.screens.ride.openGoogleMapsPin
+import com.elysium369.meet.ui.screens.ride.openGoogleStreetView
 import androidx.compose.material.icons.filled.Inventory2
 import com.elysium369.meet.ride.wallet.SinpeReceiptParser
 import com.elysium369.meet.ride.wallet.ParsedSinpeReceipt
@@ -1346,12 +1352,13 @@ fun PassengerDashboard(
 
     LaunchedEffect(userRides) {
         val unratedCompleted = userRides.firstOrNull { ride ->
-            (ride.status == "COMPLETED" || ride.serverState == "COMPLETED") &&
+            ride.serverState == "COMPLETED" &&
                 ride.passengerRating == null &&
-                !viewModel.isRatingDismissed(ride.requestId)
+                !viewModel.isRatingDismissed(ride.requestId, forDriverRole = false)
         }
         if (unratedCompleted != null) {
-            viewModel.promptRideRating(unratedCompleted)
+            // Only auto-prompts if completed within the last 30 minutes (never ambushes on old history)
+            viewModel.promptRideRating(unratedCompleted, forDriverRole = false)
         }
     }
 
@@ -2007,6 +2014,66 @@ fun PassengerDashboard(
                         )
                     }
 
+                    val previewPickupLat = pickupPin?.latitude ?: currentGps?.latitude ?: 0.0
+                    val previewPickupLng = pickupPin?.longitude ?: currentGps?.longitude ?: 0.0
+                    if (RidePlaceVisualHelper.isValidCoordinate(previewPickupLat, previewPickupLng)) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        RidePlaceVisualPreviewCard(
+                            title = "Punto de recogida",
+                            address = pickupAddress.ifBlank { currentGps?.addressName.orEmpty() },
+                            latitude = previewPickupLat,
+                            longitude = previewPickupLng,
+                            accentColor = MeetColors.neonGreen,
+                        )
+                    }
+
+                    // Quick pickup landmark cues (copy-to-share, zero optimistic mutation)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        "Referencia rápida para el chofer (toca para copiar):",
+                        color = MeetColors.textMuted,
+                        fontSize = 10.sp,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "Frente al portón",
+                            "Esquina norte",
+                            "Acera derecha",
+                            "Estoy afuera",
+                            "Entrada principal",
+                        ).forEach { cue ->
+                            Surface(
+                                onClick = {
+                                    copyTextToClipboard(
+                                        context = context,
+                                        label = "Referencia de recogida",
+                                        text = cue,
+                                        confirmation = "Copiado: \"$cue\" — pégalo en el chat del viaje",
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFF0E1D33),
+                                border = BorderStroke(0.8.dp, MeetColors.borderSubtle),
+                            ) {
+                                Text(
+                                    text = cue,
+                                    color = MeetColors.textSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Button(
@@ -2040,6 +2107,55 @@ fun PassengerDashboard(
                         Icon(Icons.Default.LocationOn, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(if (pickupPin == null) "AJUSTAR RECOGIDA EN MAPA" else "RECOGIDA FIJADA · CAMBIAR PIN")
+                    }
+                }
+            }
+        }
+
+        // Swap pickup <-> destination button (when both have valid coordinates)
+        item {
+            val swapPickupLat = pickupPin?.latitude ?: currentGps?.latitude ?: 0.0
+            val swapPickupLng = pickupPin?.longitude ?: currentGps?.longitude ?: 0.0
+            if (
+                RidePlaceVisualHelper.isValidCoordinate(swapPickupLat, swapPickupLng) &&
+                RidePlaceVisualHelper.isValidCoordinate(destLatitude, destLongitude)
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val oldPickupAddr = pickupAddress.ifBlank { currentGps?.addressName.orEmpty() }
+                            val oldPickupPlaceId = pickupPlaceId
+                            pickupAddress = destAddress
+                            pickupPlaceId = destinationPlaceId
+                            pickupPin = rideGeoPointOrNull(destLatitude, destLongitude, 10f, System.currentTimeMillis())
+                            pickupSuggestions = emptyList()
+
+                            destAddress = oldPickupAddr
+                            destLatitude = swapPickupLat
+                            destLongitude = swapPickupLng
+                            destinationPlaceId = oldPickupPlaceId
+                            destinationSuggestions = emptyList()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, MeetColors.cyberCyan.copy(alpha = 0.55f)),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.SwapVert,
+                            contentDescription = "Invertir recogida y destino",
+                            tint = MeetColors.cyberCyan,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Invertir origen y destino",
+                            color = MeetColors.cyberCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
@@ -2223,6 +2339,17 @@ fun PassengerDashboard(
                                 }
                             }
                         }
+                    }
+
+                    if (RidePlaceVisualHelper.isValidCoordinate(destLatitude, destLongitude)) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        RidePlaceVisualPreviewCard(
+                            title = "Destino del viaje",
+                            address = destAddress,
+                            latitude = destLatitude,
+                            longitude = destLongitude,
+                            accentColor = MeetColors.cyberCyan,
+                        )
                     }
 
                     OutlinedButton(
@@ -2927,6 +3054,7 @@ fun PassengerDashboard(
             },
             state = mapPinState,
             initialPoint = activeInitialPoint,
+            livePin = pendingMapPin ?: activeInitialPoint,
             routeStatus = when {
                 pickerRouteLoading -> "Calculando ruta vial real…"
                 pickerRoadRoute != null -> {
@@ -3080,12 +3208,14 @@ fun RidePinPickerDialog(
     targetLabel: String,
     state: com.elysium369.meet.ride.map.RideMapState,
     initialPoint: RideGeoPoint?,
+    livePin: RideGeoPoint? = initialPoint,
     routeStatus: String = "",
     routeStatusIsWarning: Boolean = false,
     onPinChanged: (RideGeoPoint) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (RideGeoPoint) -> Unit,
 ) {
+    val context = LocalContext.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -3124,6 +3254,36 @@ fun RidePinPickerDialog(
                                 color = MeetColors.textSecondary,
                                 fontSize = 11.sp,
                             )
+                        }
+                        val inspectPoint = livePin ?: initialPoint
+                        if (inspectPoint != null && RidePlaceVisualHelper.isValidCoordinate(inspectPoint.latitude, inspectPoint.longitude)) {
+                            Surface(
+                                onClick = { openGoogleStreetView(context, inspectPoint.latitude, inspectPoint.longitude) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MeetColors.neonGreen.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.65f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Streetview,
+                                        contentDescription = "Ver en Google Street View",
+                                        tint = MeetColors.neonGreen,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        "Street View",
+                                        color = MeetColors.neonGreen,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -3508,12 +3668,13 @@ fun DriverDashboard(
     LaunchedEffect(completedDriverRides) {
         if (driverHomeOwner != null) {
             val unratedCompleted = completedDriverRides.firstOrNull { ride ->
-                (ride.status == "COMPLETED" || ride.serverState == "COMPLETED") &&
+                ride.serverState == "COMPLETED" &&
                     ride.driverRating == null &&
-                    !viewModel.isRatingDismissed(ride.requestId)
+                    !viewModel.isRatingDismissed(ride.requestId, forDriverRole = true)
             }
             if (unratedCompleted != null) {
-                viewModel.promptRideRating(unratedCompleted)
+                // Only auto-prompts if completed within the last 30 minutes (never ambushes on old history)
+                viewModel.promptRideRating(unratedCompleted, forDriverRole = true)
             }
         }
     }
@@ -6812,6 +6973,70 @@ fun ActiveRidePanel(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
+                    }
+                }
+
+                // Uber-style visual confirmation strip (Driver & Passenger)
+                if (
+                    ride.status in listOf("ACCEPTED", "DRIVER_EN_ROUTE", "ARRIVED", "PASSENGER_ONBOARD", "IN_PROGRESS") &&
+                    RidePlaceVisualHelper.isValidCoordinate(navTargetLat, navTargetLng)
+                ) {
+                    var showActivePlacePreview by remember(ride.requestId, navTargetLat, navTargetLng) {
+                        mutableStateOf(false)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { openGoogleStreetView(context, navTargetLat, navTargetLng) },
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(Icons.Default.Streetview, null, tint = MeetColors.neonGreen, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("STREET VIEW", color = MeetColors.neonGreen, fontSize = 10.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { openGoogleMapsPin(context, navTargetLat, navTargetLng, navTargetLabel) },
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, MeetColors.cyberCyan.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(Icons.Default.Map, null, tint = MeetColors.cyberCyan, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("MAPS", color = MeetColors.cyberCyan, fontSize = 10.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { showActivePlacePreview = true },
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, Color(0xFFFFD54F).copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(Icons.Default.OpenInFull, null, tint = Color(0xFFFFD54F), modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("VISTA", color = Color(0xFFFFD54F), fontSize = 10.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    if (showActivePlacePreview) {
+                        RidePlaceVisualPreviewDialog(
+                            title = navPhaseLabel,
+                            address = navTargetLabel,
+                            latitude = navTargetLat,
+                            longitude = navTargetLng,
+                            accentColor = MeetColors.neonGreen,
+                            onOpenWaze = {
+                                showActivePlacePreview = false
+                                viewModel.openWaze(context, navTargetLat, navTargetLng, navTargetLabel)
+                            },
+                            onDismiss = { showActivePlacePreview = false },
+                        )
                     }
                 }
 

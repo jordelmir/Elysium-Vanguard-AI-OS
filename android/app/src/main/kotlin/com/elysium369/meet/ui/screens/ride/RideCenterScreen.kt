@@ -54,6 +54,13 @@ private enum class RideCenterFilter(val label: String) {
     SINPE("SINPE"),
 }
 
+private enum class RideCenterSort(val label: String) {
+    RECENT("Reciente"),
+    CLOSEST("Más cerca"),
+    BEST_FARE("Mejor tarifa"),
+    BEST_PER_KM("Mejor /km"),
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RideCenterScreen(
@@ -78,6 +85,7 @@ fun RideCenterScreen(
     }
 
     var activeFilter by remember { mutableStateOf(RideCenterFilter.ALL) }
+    var activeSort by remember { mutableStateOf(RideCenterSort.RECENT) }
     var voiceEnabled by remember {
         mutableStateOf(voicePreferences.getBoolean("voice_feedback_enabled", true))
     }
@@ -159,8 +167,8 @@ fun RideCenterScreen(
     }
     val eligibleRides = driverFeed.eligibleRides
 
-    val filteredRides = remember(eligibleRides, activeFilter) {
-        when (activeFilter) {
+    val filteredRides = remember(eligibleRides, activeFilter, activeSort, currentGps) {
+        val filtered = when (activeFilter) {
             RideCenterFilter.ALL -> eligibleRides
             RideCenterFilter.OPEN_BID -> eligibleRides.filter {
                 it.fareMode == RideFareMode.OPEN_BID.name
@@ -173,6 +181,20 @@ fun RideCenterScreen(
             }
             RideCenterFilter.SINPE -> eligibleRides.filter {
                 it.paymentMethod == "SINPE_MOVIL" || it.paymentMethod == "SINPE"
+            }
+        }
+        when (activeSort) {
+            RideCenterSort.RECENT -> filtered.sortedByDescending { it.createdAt }
+            RideCenterSort.CLOSEST -> {
+                val gps = currentGps
+                if (gps == null) filtered
+                else filtered.sortedBy {
+                    calculateDistance(gps.latitude, gps.longitude, it.pickupLatitude, it.pickupLongitude)
+                }
+            }
+            RideCenterSort.BEST_FARE -> filtered.sortedByDescending { it.priceOffer }
+            RideCenterSort.BEST_PER_KM -> filtered.sortedByDescending {
+                if (it.estimatedDistanceKm >= 0.1) it.priceOffer / it.estimatedDistanceKm else -1.0
             }
         }
     }
@@ -309,7 +331,46 @@ fun RideCenterScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            // ── Smart Sort chips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Orden:",
+                    color = MeetColors.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                RideCenterSort.entries.forEach { sort ->
+                    val selected = activeSort == sort
+                    Surface(
+                        onClick = { activeSort = sort },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) MeetColors.neonGreen.copy(alpha = 0.18f) else MeetColors.cardBackground,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (selected) MeetColors.neonGreen else MeetColors.borderSubtle,
+                        ),
+                    ) {
+                        Text(
+                            text = sort.label,
+                            color = if (selected) MeetColors.neonGreen else MeetColors.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
 
             // ── Ride list
             if (filteredRides.isEmpty()) {
@@ -382,6 +443,9 @@ private fun RideCenterCard(
     onDismiss: () -> Unit,
     onReject: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var previewPlace by remember { mutableStateOf<Triple<String, String, Pair<Double, Double>>?>(null) }
+
     val orderedStops = remember(ride.stopsJson) {
         runCatching { Json.decodeFromString<List<RideStopSnapshot>>(ride.stopsJson) }
             .getOrDefault(emptyList())
@@ -417,8 +481,11 @@ private fun RideCenterCard(
             if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
         } ?: "Pasajero"
     }
-    val passengerRatingText = remember(ride.passengerRating) {
-        ride.passengerRating?.let { String.format(Locale.US, "★ %.1f", it) } ?: "★ 4.9"
+    val passengerRatingValue = remember(ride.passengerRating) {
+        ride.passengerRating?.takeIf { it > 0.0 }
+    }
+    val farePerKmText = remember(ride.priceOffer, ride.estimatedDistanceKm, ride.currency) {
+        RidePlaceVisualHelper.formatFarePerKm(ride.priceOffer, ride.estimatedDistanceKm, ride.currency)
     }
     val preferences = remember(ride.fareBreakdownJson) {
         RidePassengerPreferences.fromJson(ride.fareBreakdownJson)
@@ -498,19 +565,39 @@ private fun RideCenterCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // ── Row 2: Price (large, centered)
-            Text(
-                text = "${ride.currency} ${ride.priceOffer.toInt()}",
-                color = Color.White,
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Black,
+            // ── Row 2: Price (large, centered) + honest €/km / ₡/km profitability badge
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center,
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "${ride.currency} ${ride.priceOffer.toInt()}",
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Black,
+                    textAlign = TextAlign.Center,
+                )
+                if (farePerKmText != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        color = MeetColors.neonGreen.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = "Rendimiento: $farePerKmText",
+                            color = MeetColors.neonGreen,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // ── Row 3: Rating + Passenger first name + trips
+            // ── Row 3: Rating + Passenger first name + elapsed time
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
@@ -523,19 +610,28 @@ private fun RideCenterCard(
                     fontSize = 13.sp,
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Icon(
-                    Icons.Default.Star,
-                    contentDescription = null,
-                    tint = Color(0xFFFFD700),
-                    modifier = Modifier.size(14.dp),
-                )
-                Spacer(modifier = Modifier.width(2.dp))
-                Text(
-                    text = passengerRatingText.removePrefix("★ ").trim(),
-                    color = Color(0xFFFFD700),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                )
+                if (passengerRatingValue != null) {
+                    Icon(
+                        Icons.Default.Star,
+                        contentDescription = null,
+                        tint = Color(0xFFFFD700),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text(
+                        text = String.format(Locale.US, "%.1f", passengerRatingValue),
+                        color = Color(0xFFFFD700),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                    )
+                } else {
+                    Text(
+                        text = "Nuevo",
+                        color = MeetColors.cyberCyan,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                    )
+                }
                 if (elapsedMins > 0) {
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
@@ -612,6 +708,40 @@ private fun RideCenterCard(
                         )
                     }
                 }
+                if (RidePlaceVisualHelper.isValidCoordinate(ride.pickupLatitude, ride.pickupLongitude)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        IconButton(
+                            onClick = {
+                                previewPlace = Triple(
+                                    "Punto de recogida",
+                                    ride.pickupAddress,
+                                    ride.pickupLatitude to ride.pickupLongitude,
+                                )
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.OpenInFull,
+                                contentDescription = "Vista satelital recogida",
+                                tint = MeetColors.cyberCyan,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                openGoogleStreetView(context, ride.pickupLatitude, ride.pickupLongitude)
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Streetview,
+                                contentDescription = "Street View recogida",
+                                tint = MeetColors.neonGreen,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             // Stops
@@ -660,6 +790,40 @@ private fun RideCenterCard(
                             color = Color(0xFFFF1744),
                             fontSize = 11.sp,
                         )
+                    }
+                }
+                if (RidePlaceVisualHelper.isValidCoordinate(ride.destLatitude, ride.destLongitude)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        IconButton(
+                            onClick = {
+                                previewPlace = Triple(
+                                    "Destino del viaje",
+                                    ride.destAddress,
+                                    ride.destLatitude to ride.destLongitude,
+                                )
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.OpenInFull,
+                                contentDescription = "Vista satelital destino",
+                                tint = MeetColors.cyberCyan,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                openGoogleStreetView(context, ride.destLatitude, ride.destLongitude)
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Streetview,
+                                contentDescription = "Street View destino",
+                                tint = Color(0xFFFF6E80),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -773,5 +937,16 @@ private fun RideCenterCard(
                 )
             }
         }
+    }
+
+    previewPlace?.let { (label, address, coords) ->
+        RidePlaceVisualPreviewDialog(
+            title = label,
+            address = address,
+            latitude = coords.first,
+            longitude = coords.second,
+            accentColor = if (label.contains("recogida", ignoreCase = true)) MeetColors.neonGreen else MeetColors.cyberCyan,
+            onDismiss = { previewPlace = null },
+        )
     }
 }

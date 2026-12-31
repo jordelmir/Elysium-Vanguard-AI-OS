@@ -8624,6 +8624,7 @@ class ObdViewModel @Inject constructor(
 
     private val _pendingRatingRide = MutableStateFlow<RideRequestEntity?>(null)
     val pendingRatingRide: StateFlow<RideRequestEntity?> = _pendingRatingRide.asStateFlow()
+    private var pendingRatingRole: String? = null
     private val dismissedRatingRideIds = mutableSetOf<String>()
     private val ratingPrefs by lazy {
         context.getSharedPreferences("meet_ride_ratings_settled", Context.MODE_PRIVATE)
@@ -8641,13 +8642,14 @@ class ObdViewModel @Inject constructor(
         ratingPrefs.edit().putBoolean("settled_${requestId}_${role.uppercase()}", true).apply()
         if (_pendingRatingRide.value?.requestId == requestId) {
             _pendingRatingRide.value = null
+            pendingRatingRole = null
         }
     }
 
     fun dismissPendingRating() {
         val ride = _pendingRatingRide.value
         if (ride != null) {
-            val role = if (_rideDriverMode.value) "DRIVER" else "PASSENGER"
+            val role = pendingRatingRole ?: if (_rideDriverMode.value) "DRIVER" else "PASSENGER"
             markRatingSettled(ride.requestId, role)
             // If the ride is COMPLETED, clear it as the active ride so reconciliation
             // doesn't keep re-triggering the rating dialog on every projection refresh.
@@ -8655,7 +8657,7 @@ class ObdViewModel @Inject constructor(
                 viewModelScope.launch(Dispatchers.IO) {
                     val ownerId = currentCloudUserId() ?: return@launch
                     val roleKey = com.elysium369.meet.ride.domain.RideRoleContextPolicy
-                        .selectionOwnerKey(ownerId, _rideDriverMode.value) ?: return@launch
+                        .selectionOwnerKey(ownerId, role == "DRIVER") ?: return@launch
                     rideDao.clearActiveRideSelection(roleKey)
                     withContext(Dispatchers.Main) {
                         applyActiveRide(null)
@@ -8664,28 +8666,39 @@ class ObdViewModel @Inject constructor(
             }
         }
         _pendingRatingRide.value = null
+        pendingRatingRole = null
     }
 
-    fun isRatingDismissed(requestId: String): Boolean {
-        val role = if (_rideDriverMode.value) "DRIVER" else "PASSENGER"
+    fun isRatingDismissed(requestId: String, forDriverRole: Boolean = _rideDriverMode.value): Boolean {
+        val role = if (forDriverRole) "DRIVER" else "PASSENGER"
         return isRatingSettled(requestId, role)
     }
 
-    fun promptRideRating(ride: RideRequestEntity) {
-        val role = if (_rideDriverMode.value) "DRIVER" else "PASSENGER"
-        val existingRating = if (_rideDriverMode.value) ride.driverRating else ride.passengerRating
-        // Guard: only prompt if the ride is truly server-COMPLETED, unrated for this role,
-        // not already dismissed, and the current user actually participated in this ride.
+    fun promptRideRating(
+        ride: RideRequestEntity,
+        forDriverRole: Boolean = _rideDriverMode.value,
+        transitionedLiveToCompleted: Boolean = false,
+    ) {
+        val role = if (forDriverRole) "DRIVER" else "PASSENGER"
+        val existingRating = if (forDriverRole) ride.driverRating else ride.passengerRating
         val myId = currentUserId ?: activePrincipalKernel.current().id
-        val isMyRide = if (_rideDriverMode.value) {
+        val isMyRide = if (forDriverRole) {
             ride.assignedDriverId == myId
         } else {
             ride.passengerId == myId
         }
-        if (ride.serverVersion > 0L && ride.serverState == "COMPLETED" &&
-            existingRating == null && !isRatingSettled(ride.requestId, role) &&
-            isMyRide
-        ) {
+        val shouldPrompt = com.elysium369.meet.ride.domain.RideRatingPromptPolicy.shouldAutoPrompt(
+            serverVersion = ride.serverVersion,
+            serverState = ride.serverState,
+            existingRating = existingRating,
+            isSettled = isRatingSettled(ride.requestId, role),
+            isParticipant = isMyRide,
+            completedAtEpochMs = ride.completedAt,
+            nowEpochMs = System.currentTimeMillis(),
+            transitionedLiveToCompleted = transitionedLiveToCompleted,
+        )
+        if (shouldPrompt) {
+            pendingRatingRole = role
             _pendingRatingRide.value = ride
         }
     }
@@ -9283,6 +9296,7 @@ class ObdViewModel @Inject constructor(
 
             val ownerId = activePrincipalKernel.current().id
             jobActiveRideCollection = viewModelScope.launch {
+                var previousEffectiveState: String? = null
                 rideDao.observeRequest(request.requestId).collect { latest ->
                     if (activePrincipalKernel.current().id != ownerId ||
                         selectedRideRequestId != request.requestId
@@ -9311,6 +9325,11 @@ class ObdViewModel @Inject constructor(
 
                         // ── Notification: disparar pop-up en cada cambio de estado ──
                         val effectiveState = latest.serverState?.ifBlank { latest.status } ?: latest.status
+                        val transitionedLiveToCompleted =
+                            previousEffectiveState != null &&
+                                previousEffectiveState != "COMPLETED" &&
+                                effectiveState == "COMPLETED"
+                        previousEffectiveState = effectiveState
                         val isDriver = _rideDriverMode.value
                         com.elysium369.meet.core.notification.ElysiumNotificationHub.processRideStateChange(
                             context = context,
@@ -9324,14 +9343,12 @@ class ObdViewModel @Inject constructor(
                             currency = latest.currency
                         )
 
-                        val role = if (isDriver) "DRIVER" else "PASSENGER"
-                        val rating = if (isDriver) latest.driverRating else latest.passengerRating
-                        val isCompleted = latest.serverVersion > 0L && latest.serverState == "COMPLETED"
-                        if (isCompleted && rating == null &&
-                            !isRatingSettled(latest.requestId, role) &&
-                            canSelectRideForCurrentRole(latest)
-                        ) {
-                            _pendingRatingRide.value = latest
+                        if (canSelectRideForCurrentRole(latest)) {
+                            promptRideRating(
+                                ride = latest,
+                                forDriverRole = isDriver,
+                                transitionedLiveToCompleted = transitionedLiveToCompleted,
+                            )
                         }
                     }
                 }

@@ -78,6 +78,7 @@ fun PassengerRideRequestScreen(
     var showPaymentSheet by remember { mutableStateOf(false) }
     var showSafetyCenter by remember { mutableStateOf(false) }
     var showDriverProfile by remember { mutableStateOf(false) }
+    var previewPlace by remember { mutableStateOf<Pair<String, RidePlaceInput>?>(null) }
 
     val activeRideReq by viewModel.activeRideRequest.collectAsState()
     val isRequesting = activeRideReq != null && activeRideReq?.assignedDriverId == null &&
@@ -174,8 +175,19 @@ fun PassengerRideRequestScreen(
                     icon = { Icon(Icons.Default.MyLocation, contentDescription = null, tint = MeetColors.neonGreen) },
                     iconColor = MeetColors.neonGreen,
                     isActive = true,
-                    onClick = { /* Open search dialog for pickup */ }
+                    onClick = { pickup?.let { previewPlace = "Punto de recogida" to it } }
                 )
+
+                pickup?.takeIf { RidePlaceVisualHelper.isValidCoordinate(it.latitude, it.longitude) }?.let { pt ->
+                    RidePlaceVisualPreviewCard(
+                        title = "Punto de recogida",
+                        address = pt.address ?: pt.displayName,
+                        latitude = pt.latitude,
+                        longitude = pt.longitude,
+                        accentColor = MeetColors.neonGreen,
+                        onOpenWaze = { viewModel.openWaze(navController.context, pt.latitude, pt.longitude, pt.displayName) },
+                    )
+                }
 
                 RideInputCard(
                     title = "Destino",
@@ -183,8 +195,19 @@ fun PassengerRideRequestScreen(
                     icon = { Icon(Icons.Default.Flag, contentDescription = null, tint = MeetColors.electricBlue) },
                     iconColor = MeetColors.electricBlue,
                     isActive = false,
-                    onClick = { /* Open search dialog for dropoff */ }
+                    onClick = { dropoff?.let { previewPlace = "Destino" to it } }
                 )
+
+                dropoff?.takeIf { RidePlaceVisualHelper.isValidCoordinate(it.latitude, it.longitude) }?.let { pt ->
+                    RidePlaceVisualPreviewCard(
+                        title = "Destino del viaje",
+                        address = pt.address ?: pt.displayName,
+                        latitude = pt.latitude,
+                        longitude = pt.longitude,
+                        accentColor = MeetColors.electricBlue,
+                        onOpenWaze = { viewModel.openWaze(navController.context, pt.latitude, pt.longitude, pt.displayName) },
+                    )
+                }
 
                 // Fare Mode Selector
                 FareModeSelector(
@@ -453,6 +476,18 @@ fun PassengerRideRequestScreen(
                     onDismiss = { showDriverProfile = false },
                     onCall = { /* Call driver */ },
                     onMessage = { /* Chat driver */ }
+                )
+            }
+
+            previewPlace?.let { (label, pt) ->
+                RidePlaceVisualPreviewDialog(
+                    title = label,
+                    address = pt.address ?: pt.displayName,
+                    latitude = pt.latitude,
+                    longitude = pt.longitude,
+                    accentColor = if (label.contains("recogida", true)) MeetColors.neonGreen else MeetColors.electricBlue,
+                    onOpenWaze = { viewModel.openWaze(navController.context, pt.latitude, pt.longitude, pt.displayName) },
+                    onDismiss = { previewPlace = null },
                 )
             }
         }
