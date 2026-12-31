@@ -24,7 +24,7 @@ MEET / ELYSIUM provides both mechanisms, backed by a canonical backend deletion 
 ---
 
 ## 3. Web Deletion Resource
-- **Public URL**: `https://meet.app/account/delete`
+- **Public URL**: `https://elysium-vanguard-legal.vercel.app/delete-account`
 - **Functionality**:
   - Secure login portal using Supabase Auth (Magic Link or OAuth).
   - One-click deletion request form allowing user to provide reason and confirm deletion.

@@ -1,54 +1,73 @@
-# MEET — DECLARACIÓN DE SERVICIOS EN PRIMER PLANO (FOREGROUND SERVICES)
-## Google Play Console FGS Policy Compliance (Android 14+ / API 34+)
+# MEET (Elysium Vanguard AI OS) — DECLARACIÓN DE SERVICIOS EN PRIMER PLANO (FGS) Y PERMISOS SENSIBLES
+## Google Play Console FGS Policy Compliance (Android 14+ / API 34–37)
 
-Para cumplir con la política de Google Play sobre permisos de tipo `FOREGROUND_SERVICE_*`, la consola solicita una justificación detallada y puede requerir un enlace a un video de demostración del flujo de usuario.
+**Package:** `com.elysium369.meet`  
+**Version:** `4.30.1` (`versionCode = 65`)  
+**Updated:** 2026-12-31
 
 ---
 
-### 1. Servicio: OBD Scanner Connected Device
-* **Permiso declarado:** `android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE`
+### 1. `connectedDevice` — Escáner OBD-II (`ObdForegroundService`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE`
 * **Componente:** `com.elysium369.meet.core.obd.ObdForegroundService`
-* **Tipo FGS:** `connectedDevice`
-* **Justificación para Play Console:**
-  > "MEET connects continuously to physical hardware OBD-II adapters (ELM327 Bluetooth/WiFi) plugged into the vehicle's diagnostic port. The connectedDevice foreground service maintains an uninterrupted telemetry stream while the vehicle engine is running, capturing real-time PIDs (coolant temperature, engine RPM, fuel trims, fault codes) even if the user switches to navigation apps or locks the screen, preventing catastrophic disconnects during active vehicle diagnosis."
-* **Notificación persistente mostrada al usuario:**
-  * *Título:* "MEET — Conexión OBD Activa"
-  * *Texto:* "Transmitiendo telemetría en tiempo real desde el escáner del vehículo."
+* **Justificación Play Console:**
+  > "Maintains a continuous Bluetooth/WiFi connection to physical OBD-II adapters (ELM327/STN) plugged into the vehicle's diagnostic port while the user switches to navigation or locks the screen, preventing disconnects during active engine diagnostics and emissions scans."
+* **Control de usuario:** Notificación persistente con estado de conexión y botón para detener.
 
----
-
-### 2. Servicio: Ride & Roadside Assistance Location Tracking
-* **Permiso declarado:** `android.permission.FOREGROUND_SERVICE_LOCATION`
+### 2. `location` — Seguimiento de Viaje y Asistencia Vial (`RideLocationTrackingService`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_LOCATION`
 * **Componente:** `com.elysium369.meet.ride.location.RideLocationTrackingService`
-* **Tipo FGS:** `location`
-* **Justificación para Play Console:**
-  > "During active roadside assistance and mechanical rescue dispatch missions, MEET utilizes a foreground location service to transmit precise GPS coordinates of the responding technician/tow truck to the stranded motorist in real time, ensuring navigation continuity, estimated arrival accuracy, and driver safety during transit."
-* **Notificación persistente mostrada al usuario:**
-  * *Título:* "Vanguard — Despacho Activo"
-  * *Texto:* "Compartiendo ubicación en tiempo real para auxilio vial."
+* **Justificación Play Console:**
+  > "Started strictly while an assigned driver or roadside responder executes an active trip (`DRIVER_EN_ROUTE`, `ARRIVED`, `IN_PROGRESS`). Provides live GPS coordinates to the ride counterparty, accurate route metering, and navigation continuity when using Waze or Google Maps. Stops immediately upon completion or cancellation."
+* **Control de usuario:** Notificación persistente de viaje activo; se detiene al concluir el viaje.
 
----
+### 3. `camera|microphone` — Elysium RecordShield (`RecordingService`)
+* **Permisos:** `android.permission.FOREGROUND_SERVICE_CAMERA`, `android.permission.FOREGROUND_SERVICE_MICROPHONE`, `android.permission.CAMERA`, `android.permission.RECORD_AUDIO`
+* **Componente:** `com.elysium.vanguard.recordshield.service.RecordingService`
+* **Justificación Play Console:**
+  > "User-initiated personal dashcam / safety video recording tool (RecordShield). Keeps local rear/front video and audio recording alive if the user minimizes the app or turns the screen off during a drive or incident. Files are stored exclusively on-device; nothing is uploaded automatically."
+* **Control de usuario:** Botón explícito Iniciar/Detener y notificación persistente con cronómetro activo.
 
-### 3. Servicio: Elysium Developer & Engineering Terminal
-* **Permiso declarado:** `android.permission.FOREGROUND_SERVICE_SPECIAL_USE`
+### 4. `microphone` — Comunicación de Voz / Llamada PTT (`CommunicationCallForegroundService`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_MICROPHONE`
+* **Componente:** `com.elysium369.meet.communications.CommunicationCallForegroundService`
+* **Justificación Play Console:**
+  > "Keeps an active user-initiated voice call or fleet Push-to-Talk session connected when the user switches to another app (e.g., navigation during roadside dispatch)."
+
+### 5. `mediaPlayback` — Motor de Audio (`SupremeBassService`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK`
+* **Componente:** `com.elysium369.meet.audio.supreme.SupremeBassService`
+* **Justificación Play Console:**
+  > "Provides uninterrupted user-initiated audio playback and equalizer controls when the app moves to the background."
+
+### 6. `mediaProjection` — Espejo de Pantalla / Diagnóstico Remoto (`ScreenMirror` en `:integrations:nexus`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION`
+* **Módulo:** `:integrations:nexus`
+* **Justificación Play Console:**
+  > "Captures the device screen strictly after the user approves Android's explicit MediaProjection consent dialog, used for user-initiated screen mirroring or assisted diagnostics. Stops immediately when the user stops sharing."
+
+### 7. `dataSync` — Transferencias de Archivos (`:integrations:filemanager`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_DATA_SYNC`
+* **Módulo:** `:integrations:filemanager`
+* **Justificación Play Console:**
+  > "Completes user-initiated local/backup file copy and transfer operations reliably without silent truncation if the app is backgrounded."
+
+### 8. `specialUse` — Terminal Técnica (`ElysiumTerminalService`)
+* **Permiso:** `android.permission.FOREGROUND_SERVICE_SPECIAL_USE`
 * **Componente:** `com.elysium369.meet.core.terminal.ElysiumTerminalService`
-* **Tipo FGS:** `specialUse`
-* **Subtipo declarado en Manifest:**
-  ```xml
-  <property
-      android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-      android:value="Terminal daemon and developer compilation environment maintenance" />
-  ```
-* **Justificación para Play Console:**
-  > "The application provides an advanced automotive engineering environment with a built-in terminal daemon for technical workshop diagnostic tooling, CAN-bus scripting, and offline automotive knowledge retrieval. The specialUse foreground service keeps long-running compilation tasks and hardware diagnostics active when the technician temporarily backgrounds the app to consult service manuals."
-* **Notificación persistente mostrada al usuario:**
-  * *Título:* "Elysium Terminal Daemon"
-  * *Texto:* "Manteniendo entorno técnico de compilación y diagnóstico activo."
+* **Justificación Play Console:**
+  > "Maintains an interactive automotive engineering terminal daemon for user-initiated local diagnostic scripting while the technician briefly switches to service manuals or wiring diagrams."
+
+### 9. Permiso Sensible: `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+* **Módulo:** `:integrations:recordshield` (y helper en Rides)
+* **Justificación Play Console:**
+  > "Only triggered by explicit user tap inside RecordShield / Driver settings to prevent Android Doze from killing an active safety dashcam recording or active driver trip GPS service. Never requested automatically on app startup."
+* **Nota de revisión:** Si Google Play exige reducir su alcance, la app ya cuenta con fallback directo hacia `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` / detalles de la app.
 
 ---
 
-### 4. Guión para el Video de Demostración (Si Google Play lo requiere)
-Si los revisores de Google Play solicitan un video demostrativo de los servicios en primer plano:
-1. **Paso 1:** Abrir la app MEET y presionar "Conectar Escáner OBD". Mostrar la notificación persistente "Conexión OBD Activa".
-2. **Paso 2:** Salir a la pantalla de inicio de Android mientras el escáner continúa leyendo datos; mostrar que la notificación sigue activa y no se interrumpe la telemetría.
-3. **Paso 3:** En la sección de Asistencia Vial / Viaje, iniciar un despacho; mostrar la notificación de seguimiento de ubicación en tiempo real.
+### Guión de Video Demostrativo (Obligatorio para Revisión Play Console)
+1. Mostrar **OBD Scanner** conectado → bajar barra de notificaciones → salir al home → sigue activo.
+2. Mostrar **Elysium Rides** (chofer en viaje activo) → tocar **Navegar con Waze** → notificación de ubicación activa → finalizar viaje y mostrar que desaparece.
+3. Mostrar **RecordShield** → otorgar permisos Cámara/Micrófono → iniciar grabación → salir al home → notificación activa → volver y detener (2 archivos locales `rear`/`front`).
+4. Mostrar **MediaProjection** (diálogo nativo de consentimiento Android) y botón de detener.

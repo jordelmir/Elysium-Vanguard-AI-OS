@@ -63,6 +63,6 @@ Google mandates complete registration and verification of all Play packages befo
 
 ## 4. Google Play Data Safety & Store Compliance
 
-- **Account Deletion URL**: Available both in-app (`Settings -> Account -> Delete Account`) and publicly hosted at `https://elysium-vanguard.app/account/delete`.
-- **Privacy Policy**: Publicly hosted and compliant with GDPR, CCPA, and Costa Rica Law No. 8968 (Protection of the Person regarding the processing of personal data).
+- **Account Deletion URL**: Available both in-app (`Settings -> Account -> Delete Account`) and publicly hosted at `https://elysium-vanguard-legal.vercel.app/delete-account`.
+- **Privacy Policy**: Publicly hosted at `https://elysium-vanguard-legal.vercel.app/privacy` and compliant with GDPR, CCPA, and Costa Rica Law No. 8968 (Protection of the Person regarding the processing of personal data).
 - **Billing Boundary**: Google Play Billing is strictly restricted to digital items (MEET Pro, digital subscriptions); external physical transportation services (rides, fares, driver earnings) are handled exclusively via external compliant payment systems and settled on the Double-Entry Ledger.

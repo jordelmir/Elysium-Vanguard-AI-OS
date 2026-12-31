@@ -53,5 +53,5 @@ MEET declares and justifies three explicit foreground service types in accordanc
 - Does your app collect or share any of the required user data types? **Yes**
 - Is all user data encrypted in transit? **Yes**
 - Do you provide a way for users to request that their data is deleted? **Yes**
-- Deletion URL: `https://meet.app/account/delete`
+- Deletion URL: `https://elysium-vanguard-legal.vercel.app/delete-account`
 

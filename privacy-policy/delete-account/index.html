@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Eliminación de Cuenta — Elysium Vanguard AI OS (MEET)</title>
+    <meta name="description" content="Portal oficial para solicitar la eliminación permanente de cuenta y datos asociados en Elysium Vanguard AI OS (MEET).">
+    <style>
+        :root {
+            --bg-deep: #0A0E1A;
+            --bg-card: #111827;
+            --neon-green: #00FFD4;
+            --cyber-cyan: #00E5FF;
+            --danger: #FF5252;
+            --text-primary: #F0F0F0;
+            --text-secondary: #9CA3AF;
+            --border: rgba(0, 255, 212, 0.18);
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+            background: var(--bg-deep);
+            color: var(--text-primary);
+            line-height: 1.7;
+            min-height: 100vh;
+        }
+        .container { max-width: 760px; margin: 0 auto; padding: 40px 20px 80px; }
+        .nav { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; margin-bottom: 24px; }
+        .nav a { color: var(--cyber-cyan); text-decoration: none; font-size: 0.85rem; font-weight: 700; padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; }
+        .nav a:hover { background: rgba(0, 229, 255, 0.1); }
+        h1 { font-size: 1.9rem; font-weight: 900; color: var(--neon-green); text-align: center; margin-bottom: 8px; }
+        .subtitle { text-align: center; color: var(--text-secondary); margin-bottom: 28px; }
+        .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 22px; margin: 18px 0; }
+        .card.warn { border-color: rgba(255, 82, 82, 0.45); background: rgba(255, 82, 82, 0.06); }
+        h2 { color: var(--cyber-cyan); font-size: 1.15rem; margin-bottom: 12px; }
+        ol, ul { padding-left: 22px; }
+        li { margin-bottom: 8px; }
+        code { background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 4px; font-size: 0.88em; }
+        .cta {
+            display: inline-block;
+            margin-top: 14px;
+            padding: 12px 20px;
+            border-radius: 10px;
+            background: var(--danger);
+            color: #fff;
+            font-weight: 800;
+            text-decoration: none;
+        }
+        .footer { text-align: center; margin-top: 48px; color: var(--text-secondary); font-size: 0.82rem; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <nav class="nav">
+            <a href="/">Política de Privacidad</a>
+            <a href="/delete-account">Eliminar Cuenta</a>
+            <a href="/terms">Términos de Servicio</a>
+            <a href="#english">English</a>
+        </nav>
+
+        <h1>Eliminación de Cuenta y Datos</h1>
+        <p class="subtitle">Elysium Vanguard AI OS · MEET (<code>com.elysium369.meet</code>) · v4.30.1</p>
+
+        <div class="card">
+            <h2>Opción 1: Eliminación directa dentro de la app (recomendada)</h2>
+            <ol>
+                <li>Abre <strong>Elysium Vanguard AI OS (MEET)</strong> con tu cuenta activa.</li>
+                <li>Ve a <strong>Ajustes → Seguridad y Privacidad → Eliminar Cuenta</strong>.</li>
+                <li>Confirma la solicitud (reautenticación por contraseña o biometría).</li>
+                <li>La app envía la solicitud autoritativa al servidor (<code>request_user_account_deletion</code>), invalida sesiones activas y revoca enlaces de viaje compartidos.</li>
+            </ol>
+        </div>
+
+        <div class="card">
+            <h2>Opción 2: Solicitud web sin reinstalar la app</h2>
+            <p>Si ya desinstalaste la app o no puedes iniciar sesión, envía una solicitud de borrado permanente desde el correo electrónico asociado a tu cuenta:</p>
+            <ul>
+                <li><strong>Destinatario:</strong> <a style="color: var(--neon-green);" href="mailto:privacy@elysiumvanguard.com?subject=Solicitud%20de%20eliminaci%C3%B3n%20de%20cuenta%20MEET">privacy@elysiumvanguard.com</a></li>
+                <li><strong>Asunto:</strong> <code>Solicitud de eliminación de cuenta MEET</code></li>
+                <li><strong>Incluye:</strong> Correo registrado en la app y confirmación explícita de que deseas eliminar la cuenta.</li>
+            </ul>
+            <a class="cta" href="mailto:privacy@elysiumvanguard.com?subject=Solicitud%20de%20eliminaci%C3%B3n%20de%20cuenta%20MEET&body=Solicito%20la%20eliminaci%C3%B3n%20permanente%20de%20mi%20cuenta%20y%20datos%20asociados%20en%20Elysium%20Vanguard%20AI%20OS%20(com.elysium369.meet).%0ACorreo%20registrado%3A%20">Solicitar eliminación por correo</a>
+        </div>
+
+        <div class="card warn">
+            <h2>¿Qué datos se eliminan y cuáles se retienen?</h2>
+            <ul>
+                <li><strong>Se eliminan o seudonimizan:</strong> Nombre completo, teléfono, presencia GPS en tiempo real, capacidades operativas, enlaces públicos de viaje compartido y credenciales de autenticación en Supabase Auth.</li>
+                <li><strong>Retención legal mínima:</strong> Registros contables o reportes periciales certificados previamente firmados pasan a estado <code>VOIDED</code> con hash encadenado (sin exponer datos personales) únicamente cuando exista obligación legal o tributaria (Costa Rica, Ley N° 8968 y normativa fiscal aplicable).</li>
+                <li><strong>Plazo de atención:</strong> Solicitudes in-app se procesan automáticamente; solicitudes por correo se atienden en un máximo de <strong>15 días hábiles</strong>.</li>
+            </ul>
+        </div>
+
+        <div id="english" style="margin-top: 56px; padding-top: 32px; border-top: 1px solid var(--border);">
+            <h1>Account &amp; Data Deletion</h1>
+            <p class="subtitle">Elysium Vanguard AI OS · MEET (<code>com.elysium369.meet</code>) · English Version</p>
+
+            <div class="card">
+                <h2>Option 1: In-App Deletion (Recommended)</h2>
+                <ol>
+                    <li>Open <strong>Elysium Vanguard AI OS (MEET)</strong> while signed in.</li>
+                    <li>Go to <strong>Settings → Security &amp; Privacy → Delete Account</strong>.</li>
+                    <li>Re-authenticate and confirm permanent deletion.</li>
+                    <li>The server invokes <code>request_user_account_deletion</code>, invalidates active sessions, and revokes active trip-sharing links.</li>
+                </ol>
+            </div>
+
+            <div class="card">
+                <h2>Option 2: Web Request Without the App</h2>
+                <p>If you uninstalled the app or cannot sign in, email us from your registered address:</p>
+                <a class="cta" href="mailto:privacy@elysiumvanguard.com?subject=MEET%20Account%20Deletion%20Request&body=Please%20permanently%20delete%20my%20Elysium%20Vanguard%20AI%20OS%20(com.elysium369.meet)%20account%20and%20associated%20personal%20data.%0ARegistered%20email%3A%20">Request Deletion via Email</a>
+            </div>
+        </div>
+
+        <div class="footer">
+            <p>© 2026 Elysium Vanguard · <a style="color: var(--cyber-cyan);" href="/">Política de Privacidad</a> · <a style="color: var(--cyber-cyan);" href="/terms">Términos de Servicio</a></p>
+        </div>
+    </div>
+</body>
+</html>

@@ -11,7 +11,7 @@ Este documento contiene las respuestas exactas que deben seleccionarse en el cue
 * **¿Todos los datos de usuario recopilados por tu aplicación están cifrados en tránsito?**
   👉 **SÍ** (Cumple cifrado en tránsito mediante protocolos estándar HTTPS/TLS para todas las conexiones de red).
 * **¿Proporcionas un mecanismo para que los usuarios soliciten la eliminación de sus datos?**
-  👉 **SÍ** (Ruta nativa en la app: *Ajustes > ELIMINAR CUENTA* y portal web público: https://elysium-vanguard.app/delete-account).
+  👉 **SÍ** (Ruta nativa en la app: *Ajustes > ELIMINAR CUENTA* y portal web público: https://elysium-vanguard-legal.vercel.app/delete-account).
 
 ---
 

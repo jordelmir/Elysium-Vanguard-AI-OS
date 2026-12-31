@@ -363,7 +363,7 @@ dependencies {
     implementation("androidx.room:room-runtime:2.8.4")
     implementation("androidx.room:room-ktx:2.8.4")
     kapt("androidx.room:room-compiler:2.8.4")
-    implementation("com.google.mlkit:text-recognition:16.0.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.google.ai.client.generativeai:generativeai:0.9.0")
@@ -415,7 +415,7 @@ dependencies {
 
     // QR Code and Barcode Processing
     implementation("com.google.zxing:core:3.5.3")
-    implementation("com.google.mlkit:barcode-scanning:17.2.0")
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation("com.google.android.gms:play-services-nearby:19.5.0")
     implementation("com.google.android.play:integrity:1.6.0")
@@ -438,7 +438,7 @@ dependencies {
     }
 
     // CameraX
-    val cameraVersion = "1.3.1"
+    val cameraVersion = "1.4.2"
     implementation("androidx.camera:camera-core:$cameraVersion")
     implementation("androidx.camera:camera-camera2:$cameraVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraVersion")
