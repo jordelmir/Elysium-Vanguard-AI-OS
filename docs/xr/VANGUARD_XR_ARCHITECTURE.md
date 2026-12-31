@@ -36,11 +36,13 @@
 
 ## 3. Diagnóstico real de compatibilidad 16 KB en Android 17
 
-- **Causa exacta del aviso al cerrar/reabrir builds `debuggable`:**
-  - `useLegacyPackaging = true` (necesario porque `LocalShellManager` y `ElysiumInteractivePtySession` ejecutan `libproot.so`, `libproot_loader.so` y `libbusybox.so` desde `applicationInfo.nativeLibraryDir`) comprime todas las `.so` del APK, por lo que Android muestra *"Error desconocido"* en las 26 librerías válidas de 16 KB (incluida `libtensorflowlite_jni.so` de `litert:1.4.2`).
-  - 4 `.so` precompiladas tienen `PT_LOAD` de 4 KB: `libnode.so`, `libmlkit_google_ocr_pipeline.so`, `libbarhopper_v3.so` y la copia antigua de `libimage_processing_util_jni.so` en `jniLibs/arm64-v8a/` (mientras `camera-core-1.4.1` ya incluye una versión alineada a 16 KB).
-- **Mitigación aplicada sin borrar funcionalidades:** `android:pageSizeCompat="enabled"` en `AndroidManifest.xml` (verificado `pageSizeCompat=36` en `dumpsys package`).
-- **Pendiente para eliminar por completo el aviso (cuando el usuario lo autorice):** actualizar/recompilar `libnode.so` y MLKit a builds 16 KB, y evaluar sacar el runtime `proot`/`busybox`/`node` a un flavor separado de sideload.
+- **Estado ELF actual (verificado sobre el APK compilado):** **`30/30` librerías `arm64-v8a` alineadas a 16 KB (`FAIL = 0`)**.
+  - Se actualizaron `com.google.mlkit:text-recognition:16.0.1`, `com.google.mlkit:barcode-scanning:17.3.0` y CameraX `1.4.2`, y se eliminaron las copias antiguas de 4 KB en `jniLibs/arm64-v8a/` (`libbarhopper_v3.so`, `libimage_processing_util_jni.so`).
+  - Se eliminó `libnode.so` (Node.js v18.20.4 EOL, ~60 MB en disco / 47.23 MB en APK, sin referencias en código; el subsistema Linux instala `nodejs` vía `apk add` dentro del contenedor cuando se solicita).
+- **Por qué puede aparecer aún el aviso en builds `debuggable`:**
+  - `useLegacyPackaging = true` (necesario hoy porque `LocalShellManager` y `ElysiumInteractivePtySession` ejecutan `libproot.so`, `libproot_loader.so` y `libbusybox.so` desde `applicationInfo.nativeLibraryDir`) comprime las `.so` dentro del APK; el verificador de Android 17 exige librerías sin comprimir en builds `debuggable` y en envíos de Google Play que declaren soporte completo sin extracción.
+- **Mitigación aplicada:** `android:pageSizeCompat="enabled"` en `AndroidManifest.xml`.
+- **Siguiente paso opcional para Google Play 16 KB total:** evaluar `useLegacyPackaging = false` separando la ejecución de `proot`/`busybox` o publicando ese subsistema en un flavor de sideload.
 
 ---
 
