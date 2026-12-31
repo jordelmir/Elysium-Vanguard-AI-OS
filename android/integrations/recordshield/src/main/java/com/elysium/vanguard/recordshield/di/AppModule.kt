@@ -41,6 +41,7 @@ object AppModule {
             RecordShieldDatabase::class.java,
             "record_shield_${com.elysium.vanguard.recordshield.RecordShieldIdentity.storageScope()}.db"
         )
+        .addMigrations(RecordShieldDatabase.MIGRATION_1_2)
         .build()
     }
 

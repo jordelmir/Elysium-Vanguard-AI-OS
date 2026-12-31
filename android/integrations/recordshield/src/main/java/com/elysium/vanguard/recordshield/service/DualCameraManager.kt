@@ -3,7 +3,7 @@ package com.elysium.vanguard.recordshield.service
 import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.camera2.*
-import android.media.*
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -14,46 +14,98 @@ import com.elysium.vanguard.recordshield.util.SafeLog as Log
 import java.io.File
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * ============================================================================
- * DualCameraManager — Simultaneous Front + Rear Camera Recording
- * ============================================================================
+ * Simultaneous Front + Rear Camera2 recording producing **two independent MP4 files**
+ * in parallel:
+ * - `rearOutput` (REAR camera — video + microphone audio when permission granted)
+ * - `frontOutput` (FRONT camera — video only, since Android mic is exclusive)
  *
- * Why Camera2 over CameraX:
- *   CameraX can only bind one camera per lifecycle owner. For simultaneous
- *   dual recording, we need Camera2 to open both camera devices independently,
- *   each with its own capture session, surface, and MediaRecorder.
- *
- * Architecture:
- *   - CameraManager opens front + rear cameras
- *   - Each camera gets its own CaptureSession with a Surface from MediaRecorder
- *   - Each camera records to a separate MP4 file
- *   - Both recordings start/stop synchronously
- *
- * HARDWARE CONTRACT (Android):
- *   1. The microphone is an EXCLUSIVE resource. Two MediaRecorders cannot both
- *      capture audio: the second one fails. So the REAR recorder carries the
- *      audio and the FRONT recorder is video only.
- *   2. Opening two cameras at the same time is only allowed for the camera
- *      pairs the device declares as concurrent. That is asked to the platform
- *      with [CameraManager.getConcurrentCameraIds]; when the front + rear pair
- *      is not supported the caller is told instead of failing silently.
- *
- * Thread Safety:
- *   - Camera2 operations require a dedicated HandlerThread
- *   - MediaRecorder must be created/started/stopped on the correct thread
- *   - Semaphore ensures exclusive access to camera open/close
- * ============================================================================
+ * Improvements:
+ * - Negotiates real supported `MediaRecorder` sizes per camera (prevents `onConfigureFailed`
+ *   on foldables / concurrent pairs that cap stream sizes).
+ * - Applies correct `SENSOR_ORIENTATION` rotation hints so both videos play upright.
+ * - Continuous recording (no 10-second teardown/reopen dropouts).
+ * - Fixes double `rearSurface.release()` / leaked `frontSurface` bug.
  */
 class DualCameraManager(private val context: Context) {
 
     companion object {
         private const val TAG = "DualCameraManager"
+        private const val OPEN_TIMEOUT_MS = 6_000L
 
-        /** How long to wait for both cameras to be ready. */
-        private const val OPEN_TIMEOUT_MS = 5_000L
+        /**
+         * Returns candidate (rearId, frontId) pairs.
+         * Official `concurrentCameraIds` pairs come first; if the device leaves that list empty,
+         * we also return the standard back + front pair so callers can attempt a real public
+         * Camera2 open (some flagships omit entries from `concurrentCameraIds` or differ by ID).
+         */
+        fun queryCandidatePairs(context: Context): List<Pair<String, String>> {
+            return try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val result = mutableListOf<Pair<String, String>>()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val pairs = cm.concurrentCameraIds.orEmpty()
+                    for (set in pairs) {
+                        val rear = set.firstOrNull { id ->
+                            runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }.getOrDefault(false)
+                        }
+                        val front = set.firstOrNull { id ->
+                            runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT }.getOrDefault(false)
+                        }
+                        if (rear != null && front != null) {
+                            result.add(rear to front)
+                        }
+                    }
+                }
+                val backId = findCameraId(cm, CameraCharacteristics.LENS_FACING_BACK)
+                val frontId = findCameraId(cm, CameraCharacteristics.LENS_FACING_FRONT)
+                if (backId != null && frontId != null) {
+                    val fallbackPair = backId to frontId
+                    if (fallbackPair !in result) result.add(fallbackPair)
+                }
+                result
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        /** Lightweight platform query without spawning a Camera2 HandlerThread. */
+        fun queryConcurrentSupport(context: Context): ConcurrentSupport {
+            return try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val backId = findCameraId(cm, CameraCharacteristics.LENS_FACING_BACK)
+                val frontId = findCameraId(cm, CameraCharacteristics.LENS_FACING_FRONT)
+                if (backId == null || frontId == null) {
+                    return ConcurrentSupport(false, null, null, "Este dispositivo no expone cámara frontal y trasera.")
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    return ConcurrentSupport(false, backId, frontId, "La cámara dual simultánea requiere Android 11 o superior.")
+                }
+                val pairs = cm.concurrentCameraIds
+                if (pairs.isNullOrEmpty()) {
+                    return ConcurrentSupport(false, backId, frontId, "HAL no declara pares concurrentes; al grabar DUAL se intentará apertura directa y si Android la bloquea usará modo alternado REAR ⇄ FRONT.")
+                }
+                val match = pairs.firstOrNull { it.contains(backId) && it.contains(frontId) }
+                if (match == null) {
+                    ConcurrentSupport(false, backId, frontId, "Este hardware no declara el par REAR+FRONT como concurrente; se intentará modo alternado.")
+                } else {
+                    ConcurrentSupport(true, backId, frontId, "OK")
+                }
+            } catch (e: Exception) {
+                ConcurrentSupport(false, null, null, "Error al consultar cámaras concurrentes: ${e.message}")
+            }
+        }
+
+        private fun findCameraId(cm: CameraManager, facing: Int): String? = try {
+            cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == facing
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -70,219 +122,175 @@ class DualCameraManager(private val context: Context) {
     private val cameraHandler = Handler(cameraThread.looper)
 
     private val openLock = Semaphore(1, true)
-    private var isRecording = false
+    private val isRecording = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
 
-    /**
-     * What the platform says about this device: can the front and the rear
-     * cameras really be open at the same time.
-     */
     data class ConcurrentSupport(
         val supported: Boolean,
         val rearCameraId: String?,
         val frontCameraId: String?,
-        /** Human readable explanation, shown to the client when unsupported. */
-        val reason: String
+        val reason: String,
     )
 
-    /**
-     * Asks the platform for the concurrent camera support. Never guesses.
-     */
-    fun queryConcurrentSupport(): ConcurrentSupport {
-        return try {
-            val backId = getCameraId(CameraCharacteristics.LENS_FACING_BACK)
-            val frontId = getCameraId(CameraCharacteristics.LENS_FACING_FRONT)
-            if (backId == null || frontId == null) {
-                return ConcurrentSupport(
-                    false, null, null,
-                    "Este dispositivo no expone camara frontal y trasera"
-                )
-            }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                return ConcurrentSupport(
-                    false, backId, frontId,
-                    "La camara concurrente requiere Android 11 o superior"
-                )
-            }
-            val pairs = cameraManager.concurrentCameraIds
-            if (pairs.isNullOrEmpty()) {
-                return ConcurrentSupport(
-                    false, backId, frontId,
-                    "El dispositivo no declara pares de camara concurrente"
-                )
-            }
-            val match = pairs.firstOrNull { set ->
-                set.contains(backId) && set.contains(frontId)
-            }
-            if (match == null) {
-                ConcurrentSupport(
-                    false, backId, frontId,
-                    "Este dispositivo no admite camara frontal y trasera simultaneas"
-                )
-            } else {
-                ConcurrentSupport(true, backId, frontId, "OK")
-            }
-        } catch (e: Exception) {
-            ConcurrentSupport(false, null, null, "No se pudo consultar el soporte de camara: ${e.message}")
-        }
-    }
+    data class DualRecordingInfo(
+        val rearSize: Size,
+        val frontSize: Size,
+        val rearHasAudio: Boolean,
+        val frontHasAudio: Boolean = false,
+    )
 
-    /**
-     * Callback for preview frame updates.
-     */
-    interface PreviewCallback {
-        fun onRearPreview(surface: Surface)
-        fun onFrontPreview(surface: Surface)
-    }
+    fun queryConcurrentSupport(): ConcurrentSupport = queryConcurrentSupport(context)
 
-    /**
-     * Open both cameras and start recording.
-     *
-     * @param preset Quality preset for recording
-     * @param rearOutput File for rear camera output (carries the audio)
-     * @param frontOutput File for front camera output (video only)
-     * @param onReady Called when both cameras are ready
-     * @param onError Called on error with exception
-     */
     @SuppressLint("MissingPermission")
     fun startDualRecording(
         preset: VideoQualityPreset,
         rearOutput: File,
         frontOutput: File,
-        onReady: () -> Unit,
-        onError: (Exception) -> Unit
+        includeAudioOnRear: Boolean,
+        onReady: (DualRecordingInfo) -> Unit,
+        onError: (Exception) -> Unit,
     ) {
-        if (isRecording) {
-            onError(IllegalStateException("Already recording"))
+        if (isRecording.get()) {
+            onError(IllegalStateException("Ya hay una grabación dual activa."))
             return
         }
 
-        // HARDWARE CONTRACT: the device must declare the front + rear pair as
-        // concurrent. Otherwise we say so instead of failing obscurely.
-        val support = queryConcurrentSupport()
-        if (!support.supported) {
-            Log.e(TAG, "Concurrent camera not supported: ${support.reason}")
-            onError(IllegalStateException(support.reason))
+        val candidates = queryCandidatePairs(context)
+        if (candidates.isEmpty()) {
+            onError(IllegalStateException("Este dispositivo no expone cámara trasera y frontal."))
             return
         }
-        val rearCameraId = support.rearCameraId!!
-        val frontCameraId = support.frontCameraId!!
+        val (rearCameraId, frontCameraId) = candidates.first()
+        val declared = queryConcurrentSupport().supported
+        Log.i(TAG, "Attempting dual Camera2 open rear=$rearCameraId front=$frontCameraId (declaredConcurrent=$declared)")
+
+        val rearSize = pickSupportedVideoSize(rearCameraId, preset)
+        val frontSize = pickSupportedVideoSize(frontCameraId, preset)
+        val rearOrientation = getOrientationHint(rearCameraId, isFront = false)
+        val frontOrientation = getOrientationHint(frontCameraId, isFront = true)
+        Log.i(TAG, "Dual sizes: rear=${rearSize.width}x${rearSize.height}@${rearOrientation}°, front=${frontSize.width}x${frontSize.height}@${frontOrientation}°, audio=$includeAudioOnRear")
+
+        val info = DualRecordingInfo(
+            rearSize = rearSize,
+            frontSize = frontSize,
+            rearHasAudio = includeAudioOnRear,
+            frontHasAudio = false,
+        )
+
+        val failedOnce = AtomicBoolean(false)
+        val fail: (Exception) -> Unit = { ex ->
+            if (failedOnce.compareAndSet(false, true)) {
+                isRecording.set(false)
+                cleanupResources()
+                onError(ex)
+            }
+        }
 
         try {
-            // The microphone can only be taken once: the REAR recorder gets the
-            // audio, the FRONT recorder is video only.
-            rearRecorder = createMediaRecorder(preset, rearOutput, withAudio = true)
-            frontRecorder = createMediaRecorder(preset, frontOutput, withAudio = false)
+            rearRecorder = createMediaRecorder(rearSize, preset.videoBitrate, rearOutput, includeAudioOnRear, rearOrientation)
+            frontRecorder = createMediaRecorder(frontSize, (preset.videoBitrate * 0.85f).toInt().coerceAtLeast(500_000), frontOutput, false, frontOrientation)
 
-            rearSurface = rearRecorder!!.surface
-            frontSurface = frontRecorder!!.surface
-
+            rearSurface = rearRecorder?.surface
+            frontSurface = frontRecorder?.surface
             if (rearSurface == null || frontSurface == null) {
-                onError(IllegalStateException("Failed to get surfaces from MediaRecorder"))
+                fail(IllegalStateException("No se pudieron crear las superficies de grabación."))
                 return
             }
 
-            isRecording = true
-
+            isRecording.set(true)
             val opened = AtomicInteger(0)
-            val onCameraOpened = {
-                if (opened.incrementAndGet() == 2) {
-                    // Both cameras opened, create sessions and start recording
-                    createCaptureSessions(preset, onReady, onError)
+            val onOpenedBoth = {
+                if (opened.incrementAndGet() == 2 && !failedOnce.get()) {
+                    createCaptureSessions(info, onReady, fail)
                 }
             }
 
             openCamera(rearCameraId, { device ->
                 rearCamera = device
-                onCameraOpened()
-            }, onError)
+                onOpenedBoth()
+            }, fail)
 
             openCamera(frontCameraId, { device ->
                 frontCamera = device
-                onCameraOpened()
-            }, onError)
-
+                onOpenedBoth()
+            }, fail)
         } catch (e: Exception) {
-            isRecording = false
-            cleanup()
-            onError(e)
+            fail(e)
         }
     }
 
-    /**
-     * Stop both recordings.
-     */
     fun stopDualRecording(onComplete: () -> Unit) {
-        if (!isRecording) {
+        if (!isRecording.compareAndSet(true, false)) {
+            cleanupResources()
             onComplete()
             return
         }
-
-        isRecording = false
-
         try {
-            // Stop sessions
-            rearSession?.stopRepeating()
-            frontSession?.stopRepeating()
-
-            // Stop recorders
-            rearRecorder?.stop()
-            frontRecorder?.stop()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error stopping recording", e)
+            try { rearSession?.stopRepeating() } catch (_: Exception) {}
+            try { frontSession?.stopRepeating() } catch (_: Exception) {}
+            try { rearSession?.abortCaptures() } catch (_: Exception) {}
+            try { frontSession?.abortCaptures() } catch (_: Exception) {}
+            try { rearRecorder?.stop() } catch (e: Exception) { Log.e(TAG, "rearRecorder.stop failed", e) }
+            try { frontRecorder?.stop() } catch (e: Exception) { Log.e(TAG, "frontRecorder.stop failed", e) }
         } finally {
-            rearRecorder?.release()
-            frontRecorder?.release()
-            rearRecorder = null
-            frontRecorder = null
-
-            rearCamera?.close()
-            frontCamera?.close()
-            rearCamera = null
-            frontCamera = null
-
-            rearSession?.close()
-            frontSession?.close()
-            rearSession = null
-            frontSession = null
-
-            rearSurface?.release()
-            frontSurface = null
-            rearSurface?.release()
-            frontSurface = null
-
+            cleanupResources()
             onComplete()
         }
     }
 
-    /**
-     * Release all resources.
-     */
     fun release() {
-        stopDualRecording { }
-        cameraThread.quitSafely()
+        if (!released.compareAndSet(false, true)) return
+        stopDualRecording {
+            runCatching { cameraThread.quitSafely() }
+        }
     }
 
-    // ========================================================================
-    // INTERNAL METHODS
-    // ========================================================================
+    private fun pickSupportedVideoSize(cameraId: String, preset: VideoQualityPreset): Size {
+        return try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+            if (sizes.isEmpty()) return Size(640, 480)
+            // Concurrent camera pairs on most Android phones reliably allow up to 1280x720 (or 1920x1080 on flagships)
+            val targetW = preset.width.coerceAtMost(1280)
+            val targetH = preset.height.coerceAtMost(720)
+            val targetPixels = targetW * targetH
+            val exact = sizes.firstOrNull { it.width == targetW && it.height == targetH }
+            if (exact != null) return exact
+            sizes.filter { it.width * it.height <= targetPixels && it.width >= 320 && it.height >= 240 }
+                .maxByOrNull { it.width * it.height }
+                ?: sizes.minByOrNull { kotlin.math.abs(it.width * it.height - targetPixels) }
+                ?: Size(640, 480)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to query video sizes for $cameraId", e)
+            Size(640, 480)
+        }
+    }
 
-    /**
-     * @param withAudio false for the front camera: the microphone is an
-     * exclusive resource and only one recorder can own it.
-     */
+    private fun getOrientationHint(cameraId: String, isFront: Boolean): Int {
+        return try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (isFront) 270 else 90
+            sensor % 360
+        } catch (_: Exception) {
+            if (isFront) 270 else 90
+        }
+    }
+
     private fun createMediaRecorder(
-        preset: VideoQualityPreset,
+        size: Size,
+        videoBitrate: Int,
         outputFile: File,
-        withAudio: Boolean
+        withAudio: Boolean,
+        orientationHint: Int,
     ): MediaRecorder {
-        val recorder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
             @Suppress("DEPRECATION")
             MediaRecorder()
         }
-
-        recorder.apply {
+        return recorder.apply {
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             if (withAudio) {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -291,25 +299,28 @@ class DualCameraManager(private val context: Context) {
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             if (withAudio) {
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(128_000)
+                setAudioSamplingRate(44_100)
             }
-            setVideoSize(preset.width, preset.height)
-            setVideoEncodingBitRate(preset.videoBitrate)
+            setVideoSize(size.width, size.height)
+            setVideoEncodingBitRate(videoBitrate)
             setVideoFrameRate(30)
-            setMaxDuration(10_000) // 10 seconds per chunk
+            setOrientationHint(orientationHint)
+            setMaxDuration(0) // Continuous individual recording until user taps STOP
             setOutputFile(outputFile.absolutePath)
+            setOnErrorListener { _, what, extra ->
+                Log.e(TAG, "MediaRecorder error what=$what extra=$extra file=${outputFile.name}")
+            }
             prepare()
         }
-
-        return recorder
     }
 
     private fun getCameraId(facing: Int): String? {
         return try {
             cameraManager.cameraIdList.firstOrNull { id ->
-                val characteristics = cameraManager.getCameraCharacteristics(id)
-                characteristics.get(CameraCharacteristics.LENS_FACING) == facing
+                cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == facing
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
@@ -318,12 +329,11 @@ class DualCameraManager(private val context: Context) {
     private fun openCamera(
         cameraId: String,
         onOpened: (CameraDevice) -> Unit,
-        onError: (Exception) -> Unit
+        onError: (Exception) -> Unit,
     ) {
-        // Exclusive access to the camera open sequence.
         val acquired = openLock.tryAcquire(OPEN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         if (!acquired) {
-            onError(IllegalStateException("Timeout opening camera $cameraId"))
+            onError(IllegalStateException("Tiempo agotado abriendo cámara $cameraId."))
             return
         }
         try {
@@ -335,14 +345,14 @@ class DualCameraManager(private val context: Context) {
 
                 override fun onDisconnected(camera: CameraDevice) {
                     openLock.release()
-                    onError(IllegalStateException("Camera $cameraId disconnected"))
                     camera.close()
+                    onError(IllegalStateException("Cámara $cameraId desconectada."))
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     openLock.release()
-                    onError(IllegalStateException("Camera $cameraId error: $error"))
                     camera.close()
+                    onError(IllegalStateException("Error de cámara $cameraId (código $error)."))
                 }
             }, cameraHandler)
         } catch (e: Exception) {
@@ -351,100 +361,105 @@ class DualCameraManager(private val context: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun createCaptureSessions(
-        preset: VideoQualityPreset,
-        onReady: () -> Unit,
-        onError: (Exception) -> Unit
+        info: DualRecordingInfo,
+        onReady: (DualRecordingInfo) -> Unit,
+        onError: (Exception) -> Unit,
     ) {
         val sessionsCreated = AtomicInteger(0)
-        val onSessionCreated = {
+        val onSessionReady = {
             if (sessionsCreated.incrementAndGet() == 2) {
-                // Both sessions created, start recording
-                startRecording()
-                onReady()
+                try {
+                    rearRecorder?.start()
+                    frontRecorder?.start()
+                    Log.i(TAG, "Dual continuous recording started (rear=${info.rearHasAudio}, front=video only)")
+                    onReady(info)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to start MediaRecorders", e)
+                    onError(e)
+                }
             }
         }
 
-        // Rear camera session
-        rearCamera?.let { camera ->
-            val captureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                rearSurface?.let { addTarget(it) }
-                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            }
-
-            camera.createCaptureSession(
-                listOf(rearSurface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        rearSession = session
-                        session.setRepeatingRequest(captureRequest.build(), null, cameraHandler)
-                        onSessionCreated()
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onError(IllegalStateException("Rear camera session config failed"))
-                    }
-                },
-                cameraHandler
-            )
+        val rCam = rearCamera
+        val fCam = frontCamera
+        val rSurf = rearSurface
+        val fSurf = frontSurface
+        if (rCam == null || fCam == null || rSurf == null || fSurf == null) {
+            onError(IllegalStateException("Cámaras o superficies nulas al crear sesiones."))
+            return
         }
 
-        // Front camera session
-        frontCamera?.let { camera ->
-            val captureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                frontSurface?.let { addTarget(it) }
-                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            }
-
-            camera.createCaptureSession(
-                listOf(frontSurface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        frontSession = session
-                        session.setRepeatingRequest(captureRequest.build(), null, cameraHandler)
-                        onSessionCreated()
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onError(IllegalStateException("Front camera session config failed"))
-                    }
-                },
-                cameraHandler
-            )
+        val rearReq = rCam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(rSurf)
+            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
+        rCam.createCaptureSession(
+            listOf(rSurf),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    rearSession = session
+                    try {
+                        session.setRepeatingRequest(rearReq.build(), null, cameraHandler)
+                        onSessionReady()
+                    } catch (e: Exception) {
+                        onError(e)
+                    }
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    onError(IllegalStateException("Falló la configuración de la cámara trasera (rear)."))
+                }
+            },
+            cameraHandler,
+        )
+
+        val frontReq = fCam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(fSurf)
+            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
+        fCam.createCaptureSession(
+            listOf(fSurf),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    frontSession = session
+                    try {
+                        session.setRepeatingRequest(frontReq.build(), null, cameraHandler)
+                        onSessionReady()
+                    } catch (e: Exception) {
+                        onError(e)
+                    }
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    onError(IllegalStateException("Falló la configuración de la cámara frontal (front)."))
+                }
+            },
+            cameraHandler,
+        )
     }
 
-    private fun startRecording() {
-        try {
-            rearRecorder?.start()
-            frontRecorder?.start()
-            Log.i(TAG, "Dual recording started (rear = video + audio, front = video only)")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start recording", e)
-            throw e
-        }
-    }
-
-    private fun cleanup() {
-        rearRecorder?.release()
-        frontRecorder?.release()
-        rearRecorder = null
-        frontRecorder = null
-
-        rearCamera?.close()
-        frontCamera?.close()
-        rearCamera = null
-        frontCamera = null
-
-        rearSession?.close()
-        frontSession?.close()
+    private fun cleanupResources() {
+        runCatching { rearSession?.close() }
+        runCatching { frontSession?.close() }
         rearSession = null
         frontSession = null
 
-        rearSurface?.release()
-        frontSurface?.release()
+        runCatching { rearCamera?.close() }
+        runCatching { frontCamera?.close() }
+        rearCamera = null
+        frontCamera = null
+
+        runCatching { rearRecorder?.release() }
+        runCatching { frontRecorder?.release() }
+        rearRecorder = null
+        frontRecorder = null
+
+        runCatching { rearSurface?.release() }
+        runCatching { frontSurface?.release() }
         rearSurface = null
         frontSurface = null
     }

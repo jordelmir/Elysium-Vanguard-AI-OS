@@ -62,6 +62,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.activity.compose.BackHandler
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.elysium.vanguard.recordshield.domain.model.RecordingType
+import com.elysium.vanguard.recordshield.service.DualCameraManager
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 
 /**
  * ============================================================================
@@ -99,7 +106,155 @@ fun HomeScreen(
     val gridColumns = if (isLargeScreen) 4 else 2
 
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val isIgnoringBatteryOptimizations = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+    var isIgnoringBatteryOptimizations by remember {
+        mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName))
+    }
+
+    val openBatteryOptimizationSettings: () -> Unit = {
+        val pkgUri = Uri.parse("package:${context.packageName}")
+        val candidates = listOf(
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri),
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
+        )
+        var launched = false
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                launched = true
+                break
+            }
+        }
+        if (!launched) {
+            Toast.makeText(
+                context,
+                "Abre Ajustes → Aplicaciones → Elysium → Batería → Sin restricciones.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    // Live permission + dual-camera hardware check (re-evaluated on ON_RESUME)
+    fun checkPerm(perm: String): Boolean =
+        ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+
+    var hasCamera by remember { mutableStateOf(checkPerm(Manifest.permission.CAMERA)) }
+    var hasAudio by remember { mutableStateOf(checkPerm(Manifest.permission.RECORD_AUDIO)) }
+    var hasNotif by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || checkPerm(Manifest.permission.POST_NOTIFICATIONS)
+        )
+    }
+    var hasLegacyStorage by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || checkPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        )
+    }
+    val concurrentSupport = remember {
+        DualCameraManager.queryConcurrentSupport(context)
+    }
+
+    val refreshPermissions = {
+        hasCamera = checkPerm(Manifest.permission.CAMERA)
+        hasAudio = checkPerm(Manifest.permission.RECORD_AUDIO)
+        hasNotif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || checkPerm(Manifest.permission.POST_NOTIFICATIONS)
+        hasLegacyStorage = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || checkPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        isIgnoringBatteryOptimizations = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    val homeLifecycle = LocalLifecycleOwner.current
+    DisposableEffect(homeLifecycle) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshPermissions()
+        }
+        homeLifecycle.lifecycle.addObserver(obs)
+        onDispose { homeLifecycle.lifecycle.removeObserver(obs) }
+    }
+
+    var pendingActionAfterPerm by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        refreshPermissions()
+        val act = pendingActionAfterPerm
+        pendingActionAfterPerm = null
+        val deniedAny = results.values.any { !it }
+        if (act != null && checkPerm(Manifest.permission.CAMERA)) {
+            act()
+        } else if (act != null && !checkPerm(Manifest.permission.CAMERA)) {
+            Toast.makeText(
+                context,
+                "Se requiere permiso de cámara para grabar video. Si no aparece el diálogo, ábrelo desde AJUSTES.",
+                Toast.LENGTH_LONG
+            ).show()
+        } else if (deniedAny) {
+            Toast.makeText(
+                context,
+                "Algunos permisos fueron denegados. Puedes habilitarlos desde AJUSTES.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val requestMissingPermissions: (List<String>, (() -> Unit)?) -> Unit = { perms, onGranted ->
+        val missing = perms.filter { !checkPerm(it) }
+        if (missing.isEmpty()) {
+            onGranted?.invoke()
+        } else {
+            pendingActionAfterPerm = onGranted
+            permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    val allRequiredPermissions = remember {
+        buildList {
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+    }
+    val allPermsReady = hasCamera && hasAudio && hasNotif && hasLegacyStorage
+
+    val launchVideo: () -> Unit = {
+        val need = buildList {
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        requestMissingPermissions(need) { RecordingService.startVideoRecording(context) }
+    }
+    val launchAudio: () -> Unit = {
+        val need = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (hasAudio) RecordingService.startAudioRecording(context)
+        else permLauncher.launch(need.toTypedArray())
+    }
+    val launchDual: () -> Unit = {
+        val need = buildList {
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (!concurrentSupport.supported) {
+            Toast.makeText(
+                context,
+                "Intentando apertura dual directa; si Android bloquea ambas cámaras a la vez, se activará modo alternado REAR ⇄ FRONT.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        requestMissingPermissions(need) { RecordingService.startDualVideoRecording(context) }
+    }
 
     // Upload success animation state
     var uploadSuccessMessage by remember { mutableStateOf<String?>(null) }
@@ -123,10 +278,13 @@ fun HomeScreen(
         }
     }
 
-    // Strict OS-level back button interception
+    // Let the user know recording stays alive in background when pressing Back/Home.
     BackHandler(enabled = isRecording) {
-        // Prevent backing out of the app when actively recording for evidence integrity
-        Toast.makeText(context, "Cannot exit while recording evidence.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            context,
+            "Grabación activa en segundo plano. Usa «← Volver a Elysium» o el botón Home del teléfono sin detenerla.",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     Box(
@@ -194,13 +352,55 @@ fun HomeScreen(
 
             // Battery Optimization Warning Card
             if (!isIgnoringBatteryOptimizations) {
-                BatteryOptimizationCard(onClick = {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:${context.packageName}")
-                    }
-                    context.startActivity(intent)
-                })
-                Spacer(modifier = Modifier.height(16.dp))
+                BatteryOptimizationCard(onClick = openBatteryOptimizationSettings)
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            // Permissions & Dual-Camera Readiness Card
+            if (!allPermsReady || !concurrentSupport.supported) {
+                PermissionsAndDualCard(
+                    hasCamera = hasCamera,
+                    hasAudio = hasAudio,
+                    hasNotif = hasNotif,
+                    dualSupported = concurrentSupport.supported,
+                    dualReason = concurrentSupport.reason,
+                    onRequestPermissions = { requestMissingPermissions(allRequiredPermissions, null) },
+                    onOpenSettings = {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                        }
+                        context.startActivity(intent)
+                    },
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            // Dual camera live status / completion banner
+            if (!dualCameraStatus.isNullOrBlank()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (dualCameraStatus!!.startsWith("Error", true) || dualCameraStatus!!.startsWith("Fallo", true)) {
+                            RecordingRed.copy(alpha = 0.16f)
+                        } else {
+                            MatrixGreen.copy(alpha = 0.12f)
+                        }
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (dualCameraStatus!!.startsWith("Error", true) || dualCameraStatus!!.startsWith("Fallo", true)) RecordingRed else MatrixGreen
+                    ),
+                ) {
+                    Text(
+                        text = dualCameraStatus!!,
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
             }
 
             // Recording Timer (visible during recording)
@@ -227,7 +427,7 @@ fun HomeScreen(
                     if (isRecording) {
                         RecordingService.stopRecording(context)
                     } else {
-                        RecordingService.startVideoRecording(context)
+                        launchVideo()
                     }
                 }
             )
@@ -236,9 +436,9 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(16.dp))
                 ModeSelector(
                     isLargeScreen = isLargeScreen,
-                    onVideoSelected = { RecordingService.startVideoRecording(context) },
-                    onAudioSelected = { RecordingService.startAudioRecording(context) },
-                    onDualVideoSelected = { RecordingService.startDualVideoRecording(context) }
+                    onVideoSelected = launchVideo,
+                    onAudioSelected = launchAudio,
+                    onDualVideoSelected = launchDual
                 )
             }
 
@@ -1053,6 +1253,66 @@ fun StatusItem(label: String, value: String, color: Color) {
             fontWeight = FontWeight.Bold,
             color = color
         )
+    }
+}
+
+@Composable
+fun PermissionsAndDualCard(
+    hasCamera: Boolean,
+    hasAudio: Boolean,
+    hasNotif: Boolean,
+    dualSupported: Boolean,
+    dualReason: String,
+    onRequestPermissions: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, if (hasCamera && hasAudio) ElectricBlue.copy(alpha = 0.5f) else WarningAmber.copy(alpha = 0.7f)),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "PERMISOS Y CÁMARA DUAL",
+                color = if (hasCamera && hasAudio) ElectricBlue else WarningAmber,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 1.sp,
+            )
+            Text(
+                text = "Cámara: ${if (hasCamera) "OK" else "FALTA"} · Micrófono: ${if (hasAudio) "OK" else "FALTA"} · Notif.: ${if (hasNotif) "OK" else "FALTA"}",
+                color = TextSecondary,
+                fontSize = 11.sp,
+            )
+            Text(
+                text = if (dualSupported) "Cámara dual simultánea (REAR + FRONT): Compatible" else "Cámara dual: $dualReason",
+                color = if (dualSupported) MatrixGreen else WarningAmber,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (!hasCamera || !hasAudio || !hasNotif) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onRequestPermissions,
+                        colors = ButtonDefaults.buttonColors(containerColor = MatrixGreen, contentColor = DeepBlack),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("CONCEDER PERMISOS", fontSize = 10.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenSettings,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("AJUSTES", color = TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -6,6 +6,8 @@ import com.elysium.vanguard.recordshield.data.local.SecureStorage
 import com.elysium.vanguard.recordshield.data.cloud.CloudStorageManager
 import com.elysium.vanguard.recordshield.data.remote.DeviceAlreadyRegisteredException
 import com.elysium.vanguard.recordshield.data.remote.DeviceRegistrationClient
+import com.elysium.vanguard.recordshield.data.share.LocalExportResult
+import com.elysium.vanguard.recordshield.data.share.LocalVideoExporter
 import com.elysium.vanguard.recordshield.domain.model.EvidenceChunk
 import com.elysium.vanguard.recordshield.domain.model.Recording
 import com.elysium.vanguard.recordshield.domain.repository.ChunkRepository
@@ -116,6 +118,18 @@ class MainViewModel @Inject constructor(
             if (chunksDir.exists()) {
                 chunksDir.deleteRecursively()
             }
+        }
+    }
+
+    fun exportRecordingToGallery(
+        recording: Recording,
+        chunks: List<EvidenceChunk> = emptyList(),
+        onResult: (LocalExportResult) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val resolvedChunks = if (chunks.isNotEmpty()) chunks else chunkRepository.getChunksForRecording(recording.id)
+            val result = LocalVideoExporter.exportRecordingToGallery(context, recording, resolvedChunks)
+            onResult(result)
         }
     }
 

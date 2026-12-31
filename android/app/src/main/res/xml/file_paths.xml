@@ -10,4 +10,6 @@
     <cache-path name="dragoncalc_exports" path="DragonCalcExports/" />
     <external-files-path name="mesh_transfers" path="Download/" />
     <cache-path name="all_cache" path="mesh_share_cache/" />
+    <files-path name="recordshield_recordings" path="recordings/" />
+    <cache-path name="recordshield_share" path="recordshield_share/" />
 </paths>
