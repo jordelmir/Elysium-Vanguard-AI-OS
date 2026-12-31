@@ -43,7 +43,13 @@ data class RecordingEntity(
     @ColumnInfo(name = "total_size_bytes")
     val totalSizeBytes: Long = 0L,
     @ColumnInfo(name = "remote_id")
-    val remoteId: String? = null // Supabase recording UUID, null until synced
+    val remoteId: String? = null, // Supabase recording UUID, null until synced
+    @ColumnInfo(name = "camera_role", defaultValue = "single")
+    val cameraRole: String = "single", // "single" | "rear" | "front"
+    @ColumnInfo(name = "session_id")
+    val sessionId: String? = null, // Shared ID linking simultaneous rear + front recordings
+    @ColumnInfo(name = "description")
+    val description: String? = null // Explicit metadata description ("rear" / "front")
 )
 
 @Entity(
@@ -140,10 +146,20 @@ interface ChunkDao {
 
 @Database(
     entities = [RecordingEntity::class, ChunkEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = true // Why: Enables migration verification in tests
 )
 abstract class RecordShieldDatabase : RoomDatabase() {
     abstract fun recordingDao(): RecordingDao
     abstract fun chunkDao(): ChunkDao
+
+    companion object {
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE recordings ADD COLUMN camera_role TEXT NOT NULL DEFAULT 'single'")
+                db.execSQL("ALTER TABLE recordings ADD COLUMN session_id TEXT")
+                db.execSQL("ALTER TABLE recordings ADD COLUMN description TEXT")
+            }
+        }
+    }
 }

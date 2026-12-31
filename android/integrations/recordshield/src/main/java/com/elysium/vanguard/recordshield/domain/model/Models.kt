@@ -3,18 +3,21 @@ package com.elysium.vanguard.recordshield.domain.model
 import java.util.UUID
 
 /**
- * ============================================================================
- * Domain Models — Core Business Entities
- * ============================================================================
- *
- * Why domain models are separate from data layer entities: Clean Architecture
- * dictates that the domain layer owns the business rules and must not depend
- * on frameworks (Room, Ktor, etc.). These models are pure Kotlin — no
- * annotations, no framework dependencies.
- * ============================================================================
+ * Domain models for Elysium Record Shield.
  */
 
-/** Represents a recording session with its lifecycle state. */
+enum class CameraRole(val value: String, val badge: String, val displayLabel: String) {
+    SINGLE("single", "SINGLE", "Cámara trasera"),
+    REAR("rear", "REAR", "REAR · Trasera"),
+    FRONT("front", "FRONT", "FRONT · Frontal");
+
+    companion object {
+        fun fromValue(raw: String?): CameraRole =
+            entries.firstOrNull { it.value.equals(raw, ignoreCase = true) } ?: SINGLE
+    }
+}
+
+/** Represents a recording session (or one individual camera stream of a dual session). */
 data class Recording(
     val id: String = UUID.randomUUID().toString(),
     val deviceId: String,
@@ -23,16 +26,19 @@ data class Recording(
     val startedAt: Long = System.currentTimeMillis(),
     val endedAt: Long? = null,
     val totalChunks: Int = 0,
-    val totalSizeBytes: Long = 0L
+    val totalSizeBytes: Long = 0L,
+    val cameraRole: CameraRole = CameraRole.SINGLE,
+    val sessionId: String? = null,
+    val description: String? = null,
 )
 
-/** Represents a single evidence fragment (5-10 seconds of captured media). */
+/** Represents a single evidence media fragment (continuous dual file or 10s chunk). */
 data class EvidenceChunk(
     val id: String = UUID.randomUUID().toString(),
     val recordingId: String,
     val chunkIndex: Int,
     val localPath: String,
-    val storagePath: String? = null, // null until uploaded
+    val storagePath: String? = null,
     val sizeBytes: Long,
     val durationMs: Int,
     val mimeType: String = "video/mp4",

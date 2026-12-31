@@ -12,12 +12,20 @@ import com.elysium369.meet.dsp.ParametricEQ
 import com.elysium369.meet.ui.theme.MeetColors
 import com.elysium369.meet.ui.components.SystemThemeCustomizerDialog
 import com.elysium369.meet.ui.theme.MeetTheme
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.style.TextOverflow
 import android.os.Bundle
 import android.os.Build
 import android.content.Context
@@ -114,6 +122,8 @@ import io.github.jan.supabase.gotrue.auth
 import io.github.jan.supabase.gotrue.handleDeeplinks
 
 
+
+val LocalBottomBarVisible = staticCompositionLocalOf<((Boolean) -> Unit)?> { null }
 
 @Composable
 private fun PlatformOwnerRouteGuard(
@@ -231,8 +241,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        passwordRecoveryRequested = handleAuthenticationIntent(intent)
-        pendingDeepLinkRoute = resolveDeepLinkRoute(intent)
+        // Only overwrite recovery/deep-link state when the incoming intent actually carries data,
+        // so returning via the launcher icon never resets the user's active screen.
+        if (intent.data != null) {
+            passwordRecoveryRequested = handleAuthenticationIntent(intent)
+            pendingDeepLinkRoute = resolveDeepLinkRoute(intent)
+        }
     }
 
     private fun resolveDeepLinkRoute(intent: Intent?): String? {
@@ -298,7 +312,12 @@ class MainActivity : ComponentActivity() {
         // It is requested on-demand when the user activates Voice Copilot
         // or attaches audio evidence in Safety reports.
 
-        permissionLauncher.launch(permissions.toTypedArray())
+        val missing = permissions.filter {
+            checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
     }
 }
 
@@ -464,6 +483,28 @@ fun MeetApp(
     val presentationModeStore = remember(context) { com.elysium369.meet.safety.ui.SafetyPresentationModeStore.getInstance(context) }
     val presentationMode by presentationModeStore.mode.collectAsState()
     val isInstitutionalPresentation = presentationMode == com.elysium369.meet.safety.ui.PresentationMode.INSTITUTIONAL_DEPUTIES_SAFETY
+    // Hide automotive chrome only on safety routes when institutional mode is active,
+    // never on Home/Scanner/DTCs/Garage/PRO (so fresh installs keep bottom navigation visible on all screen sizes).
+    val hideForInstitutionalChrome = isInstitutionalPresentation && (activeRoute?.startsWith("safety") == true)
+
+    // Universal scroll-reactive bottom bar across Home and scrollable screens:
+    // finger drags DOWN (available.y > 0) -> show; finger drags UP (available.y < 0) -> hide.
+    var bottomBarVisible by remember { mutableStateOf(true) }
+    LaunchedEffect(activeRoute) {
+        bottomBarVisible = true
+    }
+    val bottomBarScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y > 6f) {
+                    bottomBarVisible = true
+                } else if (available.y < -6f) {
+                    bottomBarVisible = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
 
     val startDestination = when {
         !onboardingCompleted -> "onboarding"
@@ -489,19 +530,28 @@ fun MeetApp(
 
     CompositionLocalProvider(
         LocalAnimatedIconStyle provides animatedIconStyle,
-        LocalAnimatedIconClock provides animatedIconClock
+        LocalAnimatedIconClock provides animatedIconClock,
+        LocalBottomBarVisible provides { visible -> bottomBarVisible = visible },
     ) {
         Scaffold(
+        modifier = Modifier.nestedScroll(bottomBarScrollConnection),
         containerColor = MeetColors.backgroundDeep,
         bottomBar = {
-            // Solo mostrar BottomNav si NO estamos en onboarding/auth/connect/safety/*, modo institucional para diputados o herramientas inmersivas
+            // Solo mostrar BottomNav si NO estamos en onboarding/auth/connect/safety/*, modo institucional de seguridad o herramientas inmersivas
             val hideNavRoutes = listOf(
                 "onboarding", "auth", "connect", "premium", "ride_service",
                 "ride_active_tracking", "ride_schedule", "ride_driver_registration",
-                "dragon_calc", "supreme_bass", "file_manager", "record_shield"
+                "dragon_calc", "supreme_bass", "file_manager", "record_shield",
+                MeetDestinations.RECORD_SHIELD,
+                MeetDestinations.VANGUARD_XR
             )
             val isSafetyRoute = activeRoute?.startsWith("safety") == true
-            if (activeRoute !in hideNavRoutes && !isSafetyRoute && !isInstitutionalPresentation && activeRoute != null) {
+            val canShowBottomNav = activeRoute !in hideNavRoutes && !isSafetyRoute && !hideForInstitutionalChrome && activeRoute != null
+            AnimatedVisibility(
+                visible = canShowBottomNav && bottomBarVisible,
+                enter = slideInVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
+                exit = slideOutVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(150)),
+            ) {
                 MeetBottomNavigation(navController)
             }
         },
@@ -509,10 +559,12 @@ fun MeetApp(
             val hideBarRoutes = listOf(
                 "onboarding", "auth", "connect", "premium", "ride_service",
                 "ride_active_tracking", "ride_schedule", "ride_driver_registration",
-                "dragon_calc", "supreme_bass", "file_manager", "record_shield"
+                "dragon_calc", "supreme_bass", "file_manager", "record_shield",
+                MeetDestinations.RECORD_SHIELD,
+                MeetDestinations.VANGUARD_XR
             )
             val isSafetyRoute = activeRoute?.startsWith("safety") == true
-            val showTopBar = !isInstitutionalPresentation && !isSafetyRoute && activeRoute !in hideBarRoutes && activeRoute != null
+            val showTopBar = !hideForInstitutionalChrome && !isSafetyRoute && activeRoute !in hideBarRoutes && activeRoute != null
             if (showTopBar) {
                 Row(
                     modifier = Modifier.fillMaxWidth().statusBarsPadding().background(MeetColors.backgroundDeep),
@@ -533,9 +585,13 @@ fun MeetApp(
         // Apply it once to the Box so all children stay within the safe area.
         // Do NOT re-apply on NavHost — that double-squeezes content and breaks layout.
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues),
+            modifier = if (activeRoute == MeetDestinations.VANGUARD_XR) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .padding(paddingValues)
+            },
         ) {
             val hideBgRoutes = listOf("onboarding", "auth", "connect", "premium", "ride_service", "ride_active_tracking", "ride_schedule", "ride_driver_registration")
             if (activeRoute !in hideBgRoutes && activeRoute != null) {
@@ -2112,6 +2168,11 @@ fun MeetApp(
                     onBack = { navController.popBackStack() }
                 )
             }
+            composable(MeetDestinations.VANGUARD_XR) {
+                com.elysium.vanguard.xr.ui.VanguardXrScreen(
+                    onBack = { navController.popBackStack() }
+                )
+            }
             composable(MeetDestinations.SUPREME_BASS_BOOST) {
                 SupremeBassBoostScreen(onBack = { navController.popBackStack() })
             }
@@ -2130,7 +2191,7 @@ fun MeetApp(
         }
 
         val liveCallState by obdViewModel.liveCallState.collectAsState()
-        if (!isInstitutionalPresentation) {
+        if (!hideForInstitutionalChrome && activeRoute != MeetDestinations.VANGUARD_XR) {
             RideLiveCallOverlay(
                 state = liveCallState,
                 onToggleMute = { obdViewModel.toggleRideCallMute() },
@@ -2148,12 +2209,14 @@ fun MeetApp(
             )
 
             // Elysium Living 3D Companion Overlay (Draco Dragon, Volt Aether, Titan Vanguard, Evair, etc.)
-            // Lives across all screens, draggable, speech bubble, TTS audible interaction, companion switcher
-            ElysiumLivingCompanionOverlay(
-                navController = navController,
-                obdViewModel = obdViewModel,
-                activeRoute = activeRoute,
-            )
+            // Hidden inside immersive full-screen tools (Vanguard XR, Record Shield) so controls are never obscured.
+            if (activeRoute != MeetDestinations.VANGUARD_XR && activeRoute != MeetDestinations.RECORD_SHIELD) {
+                ElysiumLivingCompanionOverlay(
+                    navController = navController,
+                    obdViewModel = obdViewModel,
+                    activeRoute = activeRoute,
+                )
+            }
         }
         }
         BackHandler(enabled = activeRoute != null && activeRoute != MeetDestinations.HOME) {
@@ -2776,7 +2839,7 @@ fun MeetBottomNavigation(navController: NavController) {
     ) {
         NavigationBarItem(
             icon = { AnimatedNeonIcon(Icons.Default.Home, "Home", tint = if (currentRoute == "home") MeetColors.primary else MeetColors.textMuted) },
-            label = { Text("Inicio", fontSize = 10.sp) },
+            label = { Text("Inicio", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
             selected = currentRoute == "home",
             onClick = { navController.navigateTopLevel("home") },
             colors = NavigationBarItemDefaults.colors(
@@ -2789,7 +2852,7 @@ fun MeetBottomNavigation(navController: NavController) {
         )
         NavigationBarItem(
             icon = { AnimatedNeonIcon(Icons.Default.Build, "Scanner", tint = if (currentRoute == "scanner") MeetColors.tertiary else MeetColors.textMuted) },
-            label = { Text("Scanner", fontSize = 10.sp) },
+            label = { Text("Scanner", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
             selected = currentRoute == "scanner",
             onClick = { navController.navigateTopLevel("scanner") },
             colors = NavigationBarItemDefaults.colors(
@@ -2802,7 +2865,7 @@ fun MeetBottomNavigation(navController: NavController) {
         )
         NavigationBarItem(
             icon = { AnimatedNeonIcon(Icons.Default.Warning, "DTCs", tint = if (currentRoute == "dtc") MeetColors.error else MeetColors.textMuted) },
-            label = { Text("DTCs", fontSize = 10.sp) },
+            label = { Text("DTCs", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
             selected = currentRoute == "dtc",
             onClick = { navController.navigateTopLevel("dtc") },
             colors = NavigationBarItemDefaults.colors(
@@ -2815,7 +2878,7 @@ fun MeetBottomNavigation(navController: NavController) {
         )
         NavigationBarItem(
             icon = { AnimatedNeonIcon(Icons.Default.List, "Garage", tint = if (currentRoute == "garage") MeetColors.secondary else MeetColors.textMuted) },
-            label = { Text("Garage", fontSize = 10.sp) },
+            label = { Text("Garage", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
             selected = currentRoute == "garage",
             onClick = { navController.navigateTopLevel("garage") },
             colors = NavigationBarItemDefaults.colors(
@@ -2828,7 +2891,7 @@ fun MeetBottomNavigation(navController: NavController) {
         )
         NavigationBarItem(
             icon = { AnimatedNeonIcon(Icons.Default.Star, "PRO", tint = if (currentRoute == "pro_hub") MeetColors.quaternary else MeetColors.textMuted) },
-            label = { Text("PRO", fontSize = 10.sp) },
+            label = { Text("PRO", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
             selected = currentRoute == "pro_hub",
             onClick = { navController.navigateTopLevel("pro_hub") },
             colors = NavigationBarItemDefaults.colors(

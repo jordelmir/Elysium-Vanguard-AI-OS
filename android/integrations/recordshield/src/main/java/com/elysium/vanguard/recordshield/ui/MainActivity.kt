@@ -132,16 +132,29 @@ fun RecordShieldApp(
         // viewModel.setVercelApiKey("KEY_HIDDEN")
     }
 
-    // Global Security Observer: Lockdown on Backgrounding
+    // Smart security grace window: short switches to phone Home / Gallery / WhatsApp
+    // preserve the user's exact screen; PIN re-locks only after 60s in background.
+    // Active recordings are NEVER interrupted.
     val lifecycleOwner = LocalLifecycleOwner.current
+    var stoppedAtMs by remember { mutableStateOf(0L) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.resetPinVerification()
-                val currentRoute = navController.currentDestination?.route
-                if (currentRoute == "gallery" || currentRoute?.startsWith("player") == true || currentRoute == "pin_gate") {
-                    navController.popBackStack("home", inclusive = false)
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    stoppedAtMs = System.currentTimeMillis()
                 }
+                Lifecycle.Event.ON_START -> {
+                    val awayMs = if (stoppedAtMs > 0L) System.currentTimeMillis() - stoppedAtMs else 0L
+                    stoppedAtMs = 0L
+                    if (awayMs > 60_000L && viewModel.isPinSet()) {
+                        viewModel.resetPinVerification()
+                        val currentRoute = navController.currentDestination?.route
+                        if (currentRoute == "gallery" || currentRoute?.startsWith("player") == true || currentRoute == "pin_gate") {
+                            navController.popBackStack("home", inclusive = false)
+                        }
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -150,9 +163,15 @@ fun RecordShieldApp(
         }
     }
 
+    // If a recording is already running in the foreground service, resume straight onto home
+    // (never replay the splash screen over an active recording session).
+    val initialRoute = remember {
+        if (com.elysium.vanguard.recordshield.service.RecordingService.isRecording.value) "home" else "splash"
+    }
+
     NavHost(
         navController = navController,
-        startDestination = "splash"
+        startDestination = initialRoute
     ) {
         composable("splash") {
             SplashScreen {
@@ -236,18 +255,47 @@ fun RecordShieldApp(
                 },
                 onShareRecording = { recording ->
                     sharingManager.shareRecording(recording)
+                },
+                onDownloadRecording = { recording ->
+                    viewModel.exportRecordingToGallery(recording) { res ->
+                        val msg = if (res.isSuccess) {
+                            "Guardado en ${res.folderLabel}: ${res.savedNames.joinToString(", ")}"
+                        } else if (res.isPartial) {
+                            "Guardados ${res.savedCount}/${res.totalCount} en ${res.folderLabel}. ${res.errorMessage.orEmpty()}"
+                        } else {
+                            res.errorMessage ?: "No se pudo guardar el video localmente."
+                        }
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    }
                 }
             )
         }
 
         composable("player/{recordingId}") { backStackEntry ->
             val recordingId = backStackEntry.arguments?.getString("recordingId") ?: return@composable
+            val activeRec = recordings.firstOrNull { it.id == recordingId }
             PlayerScreen(
                 recordingId = recordingId,
+                recording = activeRec,
                 chunks = selectedChunks,
                 onBackClick = {
                     navController.popBackStack()
-                }
+                },
+                onDownloadClick = activeRec?.let { rec ->
+                    {
+                        viewModel.exportRecordingToGallery(rec, selectedChunks) { res ->
+                            val msg = if (res.isSuccess) {
+                                "Guardado en ${res.folderLabel}: ${res.savedNames.joinToString(", ")}"
+                            } else {
+                                res.errorMessage ?: "No se pudo guardar localmente."
+                            }
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onShareClick = activeRec?.let { rec ->
+                    { sharingManager.shareRecording(rec, selectedChunks) }
+                },
             )
         }
 

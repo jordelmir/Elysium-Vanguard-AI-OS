@@ -140,3 +140,22 @@ The marketplace sync loop previously polled `service_requests` / `service_bids` 
 | 4.18.2 | — | — | Active principal offline ownership |
 | 4.18.1 | — | — | Authenticated ride roles |
 | 4.16.0 | — | — | CI Android verification |
+
+---
+
+## 9. Vanguard XR Experience Center & Elysium Record Shield Dual/Background (2026-12-31)
+
+- **Vanguard XR (`android/app/src/main/kotlin/com/elysium/vanguard/xr/` + `android/app/src/main/java/com/elysium/depth/DepthStereoRenderer.java`):**
+  - 100 % local, zero mandatory cloud; accessed from **Acciones rápidas → Vanguard XR** (`MeetDestinations.VANGUARD_XR`).
+  - Independent persisted configurations for **`YT VR Óptico`** (`XrYtVrConfig`: flat center seam, outer OLED corner roundness, `lensFill` `88%–116%`, `inwardOffset` binocular IPD convergence) and **`Sala IMAX Virtual 300″`** (`XrImaxConfig`: curved screen `120″/200″/300″`, seating row, 5 procedural themes, live 4-edge Ambilight bounce, dual-eye SBS or 2D).
+  - Hybrid stereo engine: native Half/Full SBS & Top-Bottom, on-device **`ZipDepth` LiteRT 1.4.2** (`200 ms`, 3×3 spatial blur, EMA `old = 0.75`), and upgraded **HD `2.5D GPU`** (`estimateHdDepth25D` + CAS sharpening).
+  - Full details and Fold6 metrics: [docs/xr/VANGUARD_XR_ARCHITECTURE.md](docs/xr/VANGUARD_XR_ARCHITECTURE.md).
+- **Elysium Record Shield (`android/integrations/recordshield/`):**
+  - 2-tier dual-camera capture: direct simultaneous `Camera2` open (`REAR` + `FRONT` individual MP4s + `metadata_rear.json`/`metadata_front.json` + SHA-256) with automatic alternating `REAR ⇄ FRONT` fallback when a HAL rejects simultaneous open.
+  - Room `v1 → v2` migration (`MIGRATION_1_2`) adding `camera_role`, `session_id`, and `description`.
+  - `LocalVideoExporter` (`MediaStore` export to `Movies/ElysiumRecordShield`) and repaired `SharingManager` (`FileProvider` paths in `file_paths.xml`).
+  - `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 1-tap redirect, `stopWithTask="false"` across foreground services, `onTaskRemoved()`, and `launchMode="singleTop"` + `alwaysRetainTaskState="true"` + `configChanges` on `MainActivity`.
+  - Full details and Fold6 evidence: [docs/recordshield/RECORD_SHIELD_DUAL_AND_BACKGROUND.md](docs/recordshield/RECORD_SHIELD_DUAL_AND_BACKGROUND.md).
+- **Scroll-reactive bottom bar (`MainActivity.kt`):**
+  - Scoped `hideForInstitutionalChrome` strictly to `safety*` routes so `Inicio`, `Scanner`, `DTCs`, `Garage`, and `PRO` remain reachable on compact screens, sliding in on scroll-down and out on scroll-up.
+

@@ -111,6 +111,22 @@ fun HomeAdaptiveScreen(
     }
 
     val scrollState = rememberScrollState()
+    val setBottomBarVisible = com.elysium369.meet.LocalBottomBarVisible.current
+    LaunchedEffect(scrollState, setBottomBarVisible) {
+        if (setBottomBarVisible == null) return@LaunchedEffect
+        var lastOffset = scrollState.value
+        snapshotFlow { scrollState.value }.collect { current ->
+            val delta = current - lastOffset
+            if (current <= 4) {
+                setBottomBarVisible(true)
+            } else if (delta > 8) {
+                setBottomBarVisible(false)
+            } else if (delta < -8) {
+                setBottomBarVisible(true)
+            }
+            lastOffset = current
+        }
+    }
     var showThemeCustomizer by remember { mutableStateOf(false) }
     var showExperienceDialog by remember { mutableStateOf(false) }
 

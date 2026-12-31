@@ -58,6 +58,22 @@
     <queries>
         <package android:name="com.waze" />
         <package android:name="com.google.android.apps.maps" />
+        <!-- Vanguard XR: verified local VR/3D/SBS apps for PackageManager discovery & launch -->
+        <package android:name="ch.plum.re7recomp.sbsclone" />
+        <package android:name="org.doom.port.magicv2stereo" />
+        <package android:name="org.doometernal.port.magicv2stereo3dmax" />
+        <package android:name="com.xport.halo4vr" />
+        <package android:name="com.xport.gears_of_war_3_vr" />
+        <package android:name="com.gow3.android.bionic.vrsbs" />
+        <package android:name="ch.plum.re2recomp.sharedclone" />
+        <package android:name="com.ghosts.recomp.vr" />
+        <package android:name="com.aw.recomp.vr" />
+        <package android:name="com.cyport.android.vr" />
+        <package android:name="dev.nxnative.android.eldenvr" />
+        <package android:name="dev.asterwake.android" />
+        <package android:name="dev.asterwake.support" />
+        <package android:name="dev.nxnative.android.vr" />
+        <package android:name="app.rvx.android.youtube.v3" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="waze" />
@@ -86,6 +102,7 @@
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
         android:networkSecurityConfig="@xml/network_security_config"
+        android:pageSizeCompat="enabled"
         android:theme="@style/Theme.ElysiumOBD">
         <meta-data
             android:name="com.google.mlkit.vision.DEPENDENCIES"
@@ -93,6 +110,9 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
+            android:alwaysRetainTaskState="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:theme="@style/Theme.ElysiumOBD">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -125,20 +145,23 @@
         
         <activity android:name=".core.mesh.MeshActivity" android:exported="false" android:label="Mesh nativo" />
 
-        <service android:name=".communications.CommunicationCallForegroundService" android:exported="false" android:foregroundServiceType="microphone" />
+        <service android:name=".communications.CommunicationCallForegroundService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="microphone" />
         <service
             android:name=".core.obd.ObdForegroundService"
             android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="false"
             android:exported="false" />
 
         <service
             android:name=".ride.location.RideLocationTrackingService"
             android:foregroundServiceType="location"
+            android:stopWithTask="false"
             android:exported="false" />
             
         <service
             android:name=".core.terminal.ElysiumTerminalService"
             android:foregroundServiceType="specialUse"
+            android:stopWithTask="false"
             android:exported="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

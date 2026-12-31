@@ -82,6 +82,7 @@ class RecordingService : LifecycleService() {
     private val cameraReady = CompletableDeferred<Unit>()
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentRecording: com.elysium.vanguard.recordshield.domain.model.Recording? = null
+    private var currentFrontRecording: com.elysium.vanguard.recordshield.domain.model.Recording? = null
     @Volatile private var recordingOwner: String? = null
     private var chunkIndex = 0
     private var timerJob: Job? = null
@@ -279,18 +280,35 @@ class RecordingService : LifecycleService() {
 
         recordingOwner = RecordShieldIdentity.principalId() ?: "local_sovereign_principal"
 
+        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (type == RecordingType.VIDEO && !hasCamera) {
+            Log.e(TAG, "Cannot start video recording: CAMERA permission missing")
+            _dualCameraStatus.value = "Falta permiso de cámara. Concédelo para grabar."
+            stopSelf()
+            return
+        }
+        if (type == RecordingType.AUDIO && !hasAudio) {
+            Log.e(TAG, "Cannot start audio recording: RECORD_AUDIO permission missing")
+            stopSelf()
+            return
+        }
+
         isDualCameraMode = dualCamera
         _isDualCamera.value = dualCamera
         _dualCameraStatus.value = null
-        Log.i(TAG, "Starting recording: type=$type, dualCamera=$dualCamera")
+        Log.i(TAG, "Starting recording: type=$type, dualCamera=$dualCamera, audio=$hasAudio")
 
-        // Start foreground immediately to avoid ANR on Android 12+
+        // Start foreground using ONLY actually granted service types (avoids Android 14+/17 SecurityException)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                buildNotification("Preparing recording..."),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
+            var fgsType = 0
+            if (type == RecordingType.VIDEO && hasCamera) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (hasAudio) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (fgsType != 0) {
+                startForeground(NOTIFICATION_ID, buildNotification("Preparing recording..."), fgsType)
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification("Preparing recording..."))
+            }
         } else {
             startForeground(NOTIFICATION_ID, buildNotification("Preparing recording..."))
         }
@@ -298,35 +316,65 @@ class RecordingService : LifecycleService() {
         // Acquire WakeLock
         acquireWakeLock()
 
-        val recording = com.elysium.vanguard.recordshield.domain.model.Recording(
+        val nowMs = System.currentTimeMillis()
+        val devId = fetchDeviceId()
+        val presetName = runCatching { secureStorage.selectedVideoQuality }.getOrDefault(VideoQualityPreset.DEFAULT.name)
+        val preset = runCatching { VideoQualityPreset.valueOf(presetName) }.getOrDefault(VideoQualityPreset.DEFAULT)
+
+        val sharedSessionId = if (dualCamera) UUID.randomUUID().toString() else null
+        val shortSession = sharedSessionId?.take(6)?.uppercase()
+
+        val primaryRecording = com.elysium.vanguard.recordshield.domain.model.Recording(
             id = UUID.randomUUID().toString(),
-            deviceId = fetchDeviceId(),
-            type = type
+            deviceId = devId,
+            type = type,
+            startedAt = nowMs,
+            cameraRole = if (dualCamera) CameraRole.REAR else CameraRole.SINGLE,
+            sessionId = sharedSessionId,
+            description = when {
+                dualCamera -> "Dual Camera • REAR (Trasera, video${if (hasAudio) " + audio" else " sin audio"}) • ${preset.label} • Sesión $shortSession"
+                type == RecordingType.AUDIO -> "Grabación de audio • Micrófono"
+                else -> "Video individual • REAR (Trasera, ${preset.label}${if (hasAudio) " + audio" else ""})"
+            },
         )
-        currentRecording = recording
+        val secondaryFrontRecording = if (dualCamera) {
+            com.elysium.vanguard.recordshield.domain.model.Recording(
+                id = UUID.randomUUID().toString(),
+                deviceId = devId,
+                type = RecordingType.VIDEO,
+                startedAt = nowMs,
+                cameraRole = CameraRole.FRONT,
+                sessionId = sharedSessionId,
+                description = "Dual Camera • FRONT (Frontal, solo video) • ${preset.label} • Sesión $shortSession",
+            )
+        } else null
+
+        currentRecording = primaryRecording
+        currentFrontRecording = secondaryFrontRecording
         chunkIndex = 0
         isAudioMode = type == RecordingType.AUDIO
         _currentRecordingType.value = type
 
         serviceScope.launch {
-            recordingRepository.createRecording(recording)
-            _currentRecordingId.value = recording.id
+            recordingRepository.createRecording(primaryRecording)
+            if (secondaryFrontRecording != null) {
+                recordingRepository.createRecording(secondaryFrontRecording)
+            }
+            _currentRecordingId.value = primaryRecording.id
             _isRecording.value = true
             _elapsedSeconds.value = 0
 
             // Start the timer
             startTimer()
 
-            if (isDualCameraMode) {
-                // Dual camera mode uses Camera2 directly
-                startDualCameraChunking(recording)
+            if (isDualCameraMode && secondaryFrontRecording != null) {
+                startDualCameraContinuous(primaryRecording, secondaryFrontRecording, preset, includeAudioOnRear = hasAudio)
             } else {
-                // Single camera mode
                 setupCamera()
                 if (isAudioMode) {
-                    startAudioChunking(recording)
+                    startAudioChunking(primaryRecording)
                 } else {
-                    startVideoChunking(recording)
+                    startVideoChunking(primaryRecording)
                 }
             }
         }
@@ -374,6 +422,7 @@ class RecordingService : LifecycleService() {
     }
 
     private fun updateCameraBinding() {
+        if (isDualCameraMode) return
         val provider = cameraProvider ?: return
         if (!_isRecording.value && !isAudioMode) {
             // Service is active but not recording? Just clear if screen is off
@@ -507,134 +556,451 @@ class RecordingService : LifecycleService() {
     }
 
     /**
-     * Dual camera chunking: Records both front and rear cameras simultaneously.
-     * Each chunk creates a folder with rear.mp4 and front.mp4 inside.
+     * Simultaneous dual-camera continuous recording producing **two independent MP4 videos**:
+     * - `rearRecording` (cameraRole = REAR, video + mic audio if granted)
+     * - `frontRecording` (cameraRole = FRONT, video only)
+     *
+     * Each stream writes to its own folder, its own Room `Recording` row (zero unique-index
+     * collisions), and its own `metadata.json` sidecar. Both local MP4 files are preserved
+     * so the user can watch, download to gallery, and share each video individually.
      */
-    private fun startDualCameraChunking(recording: com.elysium.vanguard.recordshield.domain.model.Recording) {
-        val presetName = try {
-            secureStorage.selectedVideoQuality
-        } catch (e: Exception) {
-            VideoQualityPreset.DEFAULT.name
-        }
-        val preset = try {
-            VideoQualityPreset.valueOf(presetName)
-        } catch (e: Exception) {
-            VideoQualityPreset.DEFAULT
-        }
-
+    private fun startDualCameraContinuous(
+        rearRecording: com.elysium.vanguard.recordshield.domain.model.Recording,
+        frontRecording: com.elysium.vanguard.recordshield.domain.model.Recording,
+        preset: VideoQualityPreset,
+        includeAudioOnRear: Boolean,
+    ) {
         chunkJob = serviceScope.launch {
-            Log.i(TAG, "Starting dual camera chunking with preset: ${preset.label}")
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                .format(java.util.Date(rearRecording.startedAt))
+            val sessionTag = rearRecording.sessionId?.take(6)?.uppercase().orEmpty()
 
-            while (isActive && _isRecording.value) {
-                // Create chunk folder: recordings/{recordingId}/chunk_XXXXX/
-                val chunkDir = File(filesDir, "recordings/${recording.id}/chunk_${String.format("%05d", chunkIndex)}")
-                chunkDir.mkdirs()
+            val rearDir = File(filesDir, "recordings/${rearRecording.id}").apply { mkdirs() }
+            val frontDir = File(filesDir, "recordings/${frontRecording.id}").apply { mkdirs() }
+            val rearFile = File(rearDir, "recordshield_rear_${stamp}_S${sessionTag}.mp4")
+            val frontFile = File(frontDir, "recordshield_front_${stamp}_S${sessionTag}.mp4")
 
-                val rearFile = File(chunkDir, "rear.mp4")
-                val frontFile = File(chunkDir, "front.mp4")
+            var info: DualCameraManager.DualRecordingInfo? = null
+            val startMs = System.currentTimeMillis()
+            val manager = DualCameraManager(this@RecordingService)
+            dualCameraManager = manager
 
-                try {
-                    // Initialize DualCameraManager
-                    dualCameraManager = DualCameraManager(this@RecordingService)
-                    val readyDeferred = CompletableDeferred<Unit>()
+            try {
+                val readyDeferred = CompletableDeferred<DualCameraManager.DualRecordingInfo>()
+                manager.startDualRecording(
+                    preset = preset,
+                    rearOutput = rearFile,
+                    frontOutput = frontFile,
+                    includeAudioOnRear = includeAudioOnRear,
+                    onReady = { recInfo ->
+                        readyDeferred.complete(recInfo)
+                    },
+                    onError = { ex ->
+                        readyDeferred.completeExceptionally(ex)
+                    },
+                )
 
-                    dualCameraManager!!.startDualRecording(
-                        preset = preset,
-                        rearOutput = rearFile,
-                        frontOutput = frontFile,
-                        onReady = {
-                            Log.i(TAG, "Dual cameras ready, recording started")
-                            readyDeferred.complete(Unit)
-                        },
-                        onError = { e ->
-                            Log.e(TAG, "Dual camera error", e)
-                            readyDeferred.completeExceptionally(e)
-                        }
-                    )
+                info = withTimeout(12_000L) { readyDeferred.await() }
+                val audioTag = if (info.rearHasAudio) "+ audio" else "sin audio"
+                _dualCameraStatus.value = "Grabando 2 videos: REAR ${info.rearSize.width}×${info.rearSize.height} ($audioTag) + FRONT ${info.frontSize.width}×${info.frontSize.height}"
+                updateNotification("Dual: REAR + FRONT grabando")
 
-                    // Wait for cameras to be ready
-                    withTimeout(10_000L) { readyDeferred.await() }
-
-                    // Record for CHUNK_DURATION_MS
-                    delay(CHUNK_DURATION_MS)
-
-                    // Stop recording
-                    val stopDeferred = CompletableDeferred<Unit>()
-                    dualCameraManager?.stopDualRecording {
-                        stopDeferred.complete(Unit)
-                    }
-                    withTimeout(5_000L) { stopDeferred.await() }
-
-                    // Sync pulse - wait for files to be written
-                    var rearSize = 0L
-                    var frontSize = 0L
-                    var retries = 0
-                    while (retries < 8 && (rearSize == 0L || frontSize == 0L)) {
-                        delay(200)
-                        rearSize = rearFile.length()
-                        frontSize = frontFile.length()
-                        retries++
-                    }
-
-                    if (rearFile.exists() && rearSize > 0 && frontFile.exists() && frontSize > 0) {
-                        val rearHash = computeSha256(rearFile)
-                        val frontHash = computeSha256(frontFile)
-
-                        // Create chunks for both cameras
-                        val rearChunk = EvidenceChunk(
-                            recordingId = recording.id,
-                            chunkIndex = chunkIndex,
-                            localPath = rearFile.absolutePath,
-                            sizeBytes = rearSize,
-                            durationMs = CHUNK_DURATION_MS.toInt(),
-                            mimeType = "video/mp4",
-                            sha256Hash = rearHash
-                        )
-
-                        val frontChunk = EvidenceChunk(
-                            recordingId = recording.id,
-                            chunkIndex = chunkIndex,
-                            localPath = frontFile.absolutePath,
-                            sizeBytes = frontSize,
-                            durationMs = CHUNK_DURATION_MS.toInt(),
-                            mimeType = "video/mp4",
-                            sha256Hash = frontHash
-                        )
-
-                        chunkRepository.insertChunk(rearChunk)
-                        chunkRepository.insertChunk(frontChunk)
-                        Log.i(TAG, "Dual chunks saved: rear=${rearSize}B, front=${frontSize}B, uploading...")
-
-                        // Upload both chunks (grouped by chunk index in Drive)
-                        val uploadJob = uploadScope.launch {
-                            uploadDualChunksToCloud(rearChunk, frontChunk, chunkIndex)
-                        }
-                        synchronized(pendingUploads) { pendingUploads.add(uploadJob) }
-                        uploadJob.invokeOnCompletion { synchronized(pendingUploads) { pendingUploads.remove(uploadJob) } }
-
-                        chunkIndex++
-                        updateNotification("Dual camera active")
-                    } else {
-                        Log.w(TAG, "Dual camera chunks empty after sync - discarding")
-                        rearFile.delete()
-                        frontFile.delete()
-                        chunkDir.delete()
-                    }
-
-                    // Cleanup
-                    dualCameraManager?.release()
-                    dualCameraManager = null
-
-                } catch (e: Exception) {
-                    Log.e(TAG, "Dual camera chunk $chunkIndex failed", e)
-                    // The client is told what happened instead of the recording
-                    // silently producing nothing.
-                    _dualCameraStatus.value = "FALLO DE CAMARA SIMULTANEA: ${e.message}"
-                    dualCameraManager?.release()
-                    dualCameraManager = null
+                // Keep both cameras recording cleanly until STOP is requested
+                while (isActive && _isRecording.value) {
+                    delay(150L)
                 }
+
+                // Gracefully finalize both MP4s
+                val stopDeferred = CompletableDeferred<Unit>()
+                manager.stopDualRecording { stopDeferred.complete(Unit) }
+                withTimeout(8_000L) { stopDeferred.await() }
+
+                val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(100L)
+                var rearSize = 0L
+                var frontSize = 0L
+                var retries = 0
+                while (retries < 10 && (rearSize == 0L || frontSize == 0L)) {
+                    delay(150L)
+                    rearSize = rearFile.length()
+                    frontSize = frontFile.length()
+                    retries++
+                }
+
+                val endedAt = System.currentTimeMillis()
+                if (rearFile.exists() && rearSize > 0L) {
+                    val rearHash = computeSha256(rearFile)
+                    val rearChunk = EvidenceChunk(
+                        recordingId = rearRecording.id,
+                        chunkIndex = 0,
+                        localPath = rearFile.absolutePath,
+                        sizeBytes = rearSize,
+                        durationMs = durationMs.toInt(),
+                        mimeType = "video/mp4",
+                        sha256Hash = rearHash,
+                    )
+                    chunkRepository.insertChunk(rearChunk)
+                    writeMetadataSidecar(
+                        dir = rearDir,
+                        recording = rearRecording,
+                        endedAt = endedAt,
+                        fileName = rearFile.name,
+                        sha256 = rearHash,
+                        sizeBytes = rearSize,
+                        resolution = "${info.rearSize.width}x${info.rearSize.height}",
+                        hasAudio = info.rearHasAudio,
+                    )
+                    recordingRepository.updateRecordingStatus(rearRecording.id, RecordingStatus.COMPLETED.value, endedAt)
+                    Log.i(TAG, "REAR video saved: ${rearFile.name} (${rearSize}B)")
+                } else {
+                    recordingRepository.updateRecordingStatus(rearRecording.id, RecordingStatus.INTERRUPTED.value, endedAt)
+                }
+
+                if (frontFile.exists() && frontSize > 0L) {
+                    val frontHash = computeSha256(frontFile)
+                    val frontChunk = EvidenceChunk(
+                        recordingId = frontRecording.id,
+                        chunkIndex = 0,
+                        localPath = frontFile.absolutePath,
+                        sizeBytes = frontSize,
+                        durationMs = durationMs.toInt(),
+                        mimeType = "video/mp4",
+                        sha256Hash = frontHash,
+                    )
+                    chunkRepository.insertChunk(frontChunk)
+                    writeMetadataSidecar(
+                        dir = frontDir,
+                        recording = frontRecording,
+                        endedAt = endedAt,
+                        fileName = frontFile.name,
+                        sha256 = frontHash,
+                        sizeBytes = frontSize,
+                        resolution = "${info.frontSize.width}x${info.frontSize.height}",
+                        hasAudio = false,
+                    )
+                    recordingRepository.updateRecordingStatus(frontRecording.id, RecordingStatus.COMPLETED.value, endedAt)
+                    Log.i(TAG, "FRONT video saved: ${frontFile.name} (${frontSize}B)")
+                } else {
+                    recordingRepository.updateRecordingStatus(frontRecording.id, RecordingStatus.INTERRUPTED.value, endedAt)
+                }
+
+                _dualCameraStatus.value = "Guardados 2 videos individuales (REAR y FRONT) en la bóveda."
+                UploadWorker.emitUploadSuccess("2 videos guardados: REAR y FRONT")
+            } catch (e: Exception) {
+                Log.w(TAG, "Simultaneous dual Camera2 blocked/failed; activating alternating REAR <-> FRONT fallback", e)
+                runCatching { manager.release() }
+                if (dualCameraManager === manager) dualCameraManager = null
+                if (!_isRecording.value) {
+                    runCatching {
+                        recordingRepository.updateRecordingStatus(rearRecording.id, RecordingStatus.INTERRUPTED.value, System.currentTimeMillis())
+                        recordingRepository.updateRecordingStatus(frontRecording.id, RecordingStatus.INTERRUPTED.value, System.currentTimeMillis())
+                    }
+                    return@launch
+                }
+                val reason = e.message ?: e.javaClass.simpleName
+                _dualCameraStatus.value = "Simultánea bloqueada por HAL ($reason). Grabando alternado REAR ⇄ FRONT..."
+                runAlternatingDualRecording(
+                    rearRecording = rearRecording,
+                    frontRecording = frontRecording,
+                    rearDir = rearDir,
+                    frontDir = frontDir,
+                    stamp = stamp,
+                    sessionTag = sessionTag,
+                    preset = preset,
+                    includeAudioOnRear = includeAudioOnRear,
+                    simultaneousFailureReason = reason,
+                )
+            } finally {
+                runCatching { manager.release() }
+                if (dualCameraManager === manager) dualCameraManager = null
             }
         }
+    }
+
+    /**
+     * Fallback when Android CameraService refuses simultaneous front+rear open
+     * (for example Samsung Galaxy Z Fold6: resourceCost 66+51=117 > 100).
+     * Alternates cleanly between REAR and FRONT every 6s, saving playable segments under
+     * two independent Room recordings (`cameraRole = REAR` and `cameraRole = FRONT`).
+     */
+    private suspend fun runAlternatingDualRecording(
+        rearRecording: com.elysium.vanguard.recordshield.domain.model.Recording,
+        frontRecording: com.elysium.vanguard.recordshield.domain.model.Recording,
+        rearDir: File,
+        frontDir: File,
+        stamp: String,
+        sessionTag: String,
+        preset: VideoQualityPreset,
+        includeAudioOnRear: Boolean,
+        simultaneousFailureReason: String,
+    ) {
+        val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val backId = cm.cameraIdList.firstOrNull { id ->
+            runCatching { cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK }.getOrDefault(false)
+        }
+        val frontId = cm.cameraIdList.firstOrNull { id ->
+            runCatching { cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT }.getOrDefault(false)
+        }
+        if (backId == null || frontId == null) {
+            _dualCameraStatus.value = "Error cámara dual: no se encontraron cámaras trasera y frontal."
+            _isRecording.value = false
+            return
+        }
+
+        // Release CameraX preview if still holding camera 0
+        withContext(Dispatchers.Main) {
+            runCatching { cameraProvider?.unbindAll() }
+        }
+        delay(250L)
+
+        var rearIdx = 0
+        var frontIdx = 0
+        var rearTotalBytes = 0L
+        var frontTotalBytes = 0L
+        var rearLastHash = ""
+        var frontLastHash = ""
+        var rearLastRes = ""
+        var frontLastRes = ""
+        var isRearTurn = true
+        val segmentMs = 6_000L
+
+        while (currentCoroutineContext().isActive && _isRecording.value) {
+            val activeId = if (isRearTurn) backId else frontId
+            val roleLabel = if (isRearTurn) "REAR" else "FRONT"
+            val rec = if (isRearTurn) rearRecording else frontRecording
+            val outDir = if (isRearTurn) rearDir else frontDir
+            val segIdx = if (isRearTurn) rearIdx else frontIdx
+            val outFile = File(outDir, "recordshield_${roleLabel.lowercase()}_${stamp}_S${sessionTag}_seg${String.format("%02d", segIdx + 1)}.mp4")
+
+            _dualCameraStatus.value = "DUAL alternado: grabando $roleLabel #${segIdx + 1} (HAL: sin simultánea)"
+            updateNotification("Dual alternado: $roleLabel")
+
+            val result = recordSingleCamera2Segment(
+                cm = cm,
+                cameraId = activeId,
+                isFront = !isRearTurn,
+                preset = preset,
+                outputFile = outFile,
+                withAudio = isRearTurn && includeAudioOnRear,
+                durationMs = segmentMs,
+            )
+
+            if (result != null && outFile.exists() && outFile.length() > 0L) {
+                val hash = computeSha256(outFile)
+                val size = outFile.length()
+                chunkRepository.insertChunk(
+                    EvidenceChunk(
+                        recordingId = rec.id,
+                        chunkIndex = segIdx,
+                        localPath = outFile.absolutePath,
+                        sizeBytes = size,
+                        durationMs = result.elapsedMs.toInt().coerceAtLeast(100),
+                        mimeType = "video/mp4",
+                        sha256Hash = hash,
+                    )
+                )
+                if (isRearTurn) {
+                    rearIdx++
+                    rearTotalBytes += size
+                    rearLastHash = hash
+                    rearLastRes = "${result.width}x${result.height}"
+                } else {
+                    frontIdx++
+                    frontTotalBytes += size
+                    frontLastHash = hash
+                    frontLastRes = "${result.width}x${result.height}"
+                }
+                Log.i(TAG, "Alternating $roleLabel segment #${segIdx + 1} saved: ${size}B")
+            } else {
+                runCatching { outFile.delete() }
+            }
+
+            isRearTurn = !isRearTurn
+            if (_isRecording.value) delay(250L)
+        }
+
+        val endedAt = System.currentTimeMillis()
+        if (rearIdx > 0) {
+            writeMetadataSidecar(
+                dir = rearDir,
+                recording = rearRecording,
+                endedAt = endedAt,
+                fileName = "recordshield_rear_${stamp}_S${sessionTag}_seg*.mp4",
+                sha256 = rearLastHash,
+                sizeBytes = rearTotalBytes,
+                resolution = rearLastRes,
+                hasAudio = includeAudioOnRear,
+                captureMode = "alternating_dual",
+                note = "HAL bloqueó simultánea ($simultaneousFailureReason). $rearIdx seg. REAR.",
+            )
+            recordingRepository.updateRecordingStatus(rearRecording.id, RecordingStatus.COMPLETED.value, endedAt)
+        } else {
+            recordingRepository.updateRecordingStatus(rearRecording.id, RecordingStatus.INTERRUPTED.value, endedAt)
+        }
+
+        if (frontIdx > 0) {
+            writeMetadataSidecar(
+                dir = frontDir,
+                recording = frontRecording,
+                endedAt = endedAt,
+                fileName = "recordshield_front_${stamp}_S${sessionTag}_seg*.mp4",
+                sha256 = frontLastHash,
+                sizeBytes = frontTotalBytes,
+                resolution = frontLastRes,
+                hasAudio = false,
+                captureMode = "alternating_dual",
+                note = "HAL bloqueó simultánea ($simultaneousFailureReason). $frontIdx seg. FRONT.",
+            )
+            recordingRepository.updateRecordingStatus(frontRecording.id, RecordingStatus.COMPLETED.value, endedAt)
+        } else {
+            recordingRepository.updateRecordingStatus(frontRecording.id, RecordingStatus.INTERRUPTED.value, endedAt)
+        }
+
+        _dualCameraStatus.value = "Guardados en bóveda (alternado): $rearIdx REAR + $frontIdx FRONT."
+        UploadWorker.emitUploadSuccess("Alternado guardado: $rearIdx REAR + $frontIdx FRONT")
+    }
+
+    private data class SingleSegmentResult(val width: Int, val height: Int, val elapsedMs: Long)
+
+    @Suppress("DEPRECATION")
+    @android.annotation.SuppressLint("MissingPermission")
+    private suspend fun recordSingleCamera2Segment(
+        cm: CameraManager,
+        cameraId: String,
+        isFront: Boolean,
+        preset: VideoQualityPreset,
+        outputFile: File,
+        withAudio: Boolean,
+        durationMs: Long,
+    ): SingleSegmentResult? {
+        val thread = android.os.HandlerThread("RS-AltCam").apply { start() }
+        val handler = android.os.Handler(thread.looper)
+        var recorder: android.media.MediaRecorder? = null
+        var camera: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var surface: android.view.Surface? = null
+        return try {
+            val chars = cm.getCameraCharacteristics(cameraId)
+            val map = chars.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(android.media.MediaRecorder::class.java)?.toList().orEmpty()
+            val targetW = preset.width.coerceAtMost(1280)
+            val targetH = preset.height.coerceAtMost(720)
+            val chosen = sizes.firstOrNull { it.width == targetW && it.height == targetH }
+                ?: sizes.filter { it.width * it.height <= targetW * targetH && it.width >= 320 }
+                    .maxByOrNull { it.width * it.height }
+                ?: android.util.Size(640, 480)
+            val orientation = (chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) ?: if (isFront) 270 else 90) % 360
+
+            recorder = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                android.media.MediaRecorder(this@RecordingService)
+            } else {
+                android.media.MediaRecorder()
+            }).apply {
+                setVideoSource(android.media.MediaRecorder.VideoSource.SURFACE)
+                if (withAudio) setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+                setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
+                setVideoEncoder(android.media.MediaRecorder.VideoEncoder.H264)
+                if (withAudio) {
+                    setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC)
+                    setAudioEncodingBitRate(128_000)
+                    setAudioSamplingRate(44_100)
+                }
+                setVideoSize(chosen.width, chosen.height)
+                setVideoEncodingBitRate(preset.videoBitrate)
+                setVideoFrameRate(30)
+                setOrientationHint(orientation)
+                setMaxDuration(0)
+                setOutputFile(outputFile.absolutePath)
+                prepare()
+            }
+            surface = recorder.surface
+
+            val camDeferred = CompletableDeferred<CameraDevice>()
+            cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(dev: CameraDevice) { camDeferred.complete(dev) }
+                override fun onDisconnected(dev: CameraDevice) {
+                    dev.close()
+                    camDeferred.completeExceptionally(IllegalStateException("Camera $cameraId disconnected"))
+                }
+                override fun onError(dev: CameraDevice, error: Int) {
+                    dev.close()
+                    camDeferred.completeExceptionally(IllegalStateException("Camera $cameraId error $error"))
+                }
+            }, handler)
+            camera = withTimeout(5_000L) { camDeferred.await() }
+
+            val sessDeferred = CompletableDeferred<CameraCaptureSession>()
+            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(surface!!)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            }
+            camera.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    runCatching { s.setRepeatingRequest(req.build(), null, handler) }
+                    sessDeferred.complete(s)
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    sessDeferred.completeExceptionally(IllegalStateException("Session configure failed for $cameraId"))
+                }
+            }, handler)
+            session = withTimeout(5_000L) { sessDeferred.await() }
+
+            val startMs = System.currentTimeMillis()
+            recorder.start()
+            while (currentCoroutineContext().isActive && _isRecording.value && (System.currentTimeMillis() - startMs) < durationMs) {
+                delay(150L)
+            }
+            val elapsed = System.currentTimeMillis() - startMs
+            runCatching { session.stopRepeating() }
+            runCatching { recorder.stop() }
+            SingleSegmentResult(chosen.width, chosen.height, elapsed)
+        } catch (e: Exception) {
+            Log.e(TAG, "Alternating segment failed for camera $cameraId", e)
+            null
+        } finally {
+            runCatching { session?.close() }
+            runCatching { camera?.close() }
+            runCatching { recorder?.release() }
+            runCatching { surface?.release() }
+            runCatching { thread.quitSafely() }
+        }
+    }
+
+    private fun writeMetadataSidecar(
+        dir: File,
+        recording: com.elysium.vanguard.recordshield.domain.model.Recording,
+        endedAt: Long,
+        fileName: String,
+        sha256: String,
+        sizeBytes: Long,
+        resolution: String,
+        hasAudio: Boolean,
+        captureMode: String = "simultaneous_dual",
+        note: String? = null,
+    ) {
+        runCatching {
+            val safeDesc = (recording.description ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
+            val safeNote = (note ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
+            val json = """
+                {
+                  "recordingId": "${recording.id}",
+                  "sessionId": ${recording.sessionId?.let { "\"$it\"" } ?: "null"},
+                  "captureMode": "$captureMode",
+                  "camera": "${recording.cameraRole.value}",
+                  "cameraLabel": "${recording.cameraRole.displayLabel}",
+                  "description": "$safeDesc",
+                  "note": "$safeNote",
+                  "fileName": "$fileName",
+                  "sizeBytes": $sizeBytes,
+                  "resolution": "$resolution",
+                  "hasAudio": $hasAudio,
+                  "sha256": "$sha256",
+                  "startedAtMs": ${recording.startedAt},
+                  "endedAtMs": $endedAt
+                }
+            """.trimIndent()
+            File(dir, "metadata_${recording.cameraRole.value}.json").writeText(json)
+        }.onFailure { Log.w(TAG, "Failed writing metadata sidecar", it) }
     }
 
     /**
@@ -960,6 +1326,7 @@ class RecordingService : LifecycleService() {
         if (!_isRecording.value) return
 
         _isRecording.value = false
+        _isDualCamera.value = false
         _currentRecordingType.value = null
         isDualCameraMode = false
         timerJob?.cancel()
@@ -968,8 +1335,10 @@ class RecordingService : LifecycleService() {
         // We set _isRecording.value to false, which signals the delay loops to finish, stops the recorder,
         // and safely waits for VideoRecordEvent.Finalize to complete.
         val recordingToFinish = currentRecording
+        val frontToFinish = currentFrontRecording
         _currentRecordingId.value = null
         currentRecording = null
+        currentFrontRecording = null
 
         uploadScope.launch {
             try {
@@ -1002,12 +1371,20 @@ class RecordingService : LifecycleService() {
 
             if (recordingToFinish != null) {
                 try {
+                    val now = System.currentTimeMillis()
                     recordingRepository.updateRecordingStatus(
                         recordingToFinish.id,
                         RecordingStatus.COMPLETED.value,
-                        System.currentTimeMillis()
+                        now
                     )
-                    Log.i(TAG, "Recording ${recordingToFinish.id} marked COMPLETED in Room DB")
+                    if (frontToFinish != null) {
+                        recordingRepository.updateRecordingStatus(
+                            frontToFinish.id,
+                            RecordingStatus.COMPLETED.value,
+                            now
+                        )
+                    }
+                    Log.i(TAG, "Recording(s) marked COMPLETED in Room DB")
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to mark recording as COMPLETED", e)
                 }
@@ -1024,6 +1401,15 @@ class RecordingService : LifecycleService() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep foreground recording alive even if the user leaves or swipes the app task.
+        if (_isRecording.value) {
+            Log.i(TAG, "Task removed while recording active — keeping foreground service alive")
+            updateNotification("Grabación activa en segundo plano")
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     @CallSuper
     override fun onDestroy() {
         try { unregisterReceiver(screenStateReceiver) } catch (_: Exception) {}
@@ -1031,16 +1417,28 @@ class RecordingService : LifecycleService() {
         // If destroyed without proper stop, ensure recording is saved as completed or interrupted
         if (_isRecording.value) {
             _isRecording.value = false
+            _isDualCamera.value = false
             _currentRecordingType.value = null
             val orphan = currentRecording
+            val orphanFront = currentFrontRecording
+            currentRecording = null
+            currentFrontRecording = null
             if (orphan != null) {
                 uploadScope.launch {
+                    val now = System.currentTimeMillis()
                     try {
                         recordingRepository.updateRecordingStatus(
                             orphan.id,
-                            RecordingStatus.COMPLETED.value,
-                            System.currentTimeMillis()
+                            RecordingStatus.INTERRUPTED.value,
+                            now
                         )
+                        if (orphanFront != null) {
+                            recordingRepository.updateRecordingStatus(
+                                orphanFront.id,
+                                RecordingStatus.INTERRUPTED.value,
+                                now
+                            )
+                        }
                     } catch (_: Exception) {}
                 }
             }

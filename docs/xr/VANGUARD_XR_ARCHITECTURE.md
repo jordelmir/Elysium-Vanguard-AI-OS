@@ -1,0 +1,79 @@
+# Vanguard XR Experience Center — Arquitectura, Inventario y Evidencia
+
+**Fecha:** 2026-12-31  
+**Rama:** `feat/vanguard-xr-center` → sincronizada en `main`  
+**Punto de entrada:** `Elysium Vanguard AI OS → Acciones rápidas → Vanguard XR` (`MeetDestinations.VANGUARD_XR`)  
+**Política:** 100 % local, sin nube obligatoria, aditivo (cero módulos eliminados), evidencia real separada de roadmap.
+
+---
+
+## 1. Inventario de capacidades
+
+| Capacidad | Estado | Evidencia |
+|---|---|---|
+| Cine virtual local `120″` / `200″` / `300″` (2D, SBS, YT VR Óptico) | `VERIFIED_IMPLEMENTED` | `300″` = `6.64 × 3.74 m`, distancia `5.2 m`, FOV horizontal **`65°`** verificado en Fold6 |
+| Modo **YT VR Óptico** (superelipse redondeada `|x|³ + |y|³ ≤ 1`, negro OLED) | `VERIFIED_IMPLEMENTED` | Renderizado en vivo en Fold6 (`2376×968`, `120.0 FPS GL`) sin errores de shader |
+| **IA monocular `ZipDepth`** (`zipdepth_256_int8dr.tflite`, MIT + `litert:1.4.2`, Apache-2.0) | `VERIFIED_IMPLEMENTED` | Inicializado en **`34 ms`**, inferencia real **`76 ms`** en Fold6 mientras el GL corre a **`120.0 FPS`** |
+| Modo **2.5D Heurístico** (GPU, zero CPU readback) | `VERIFIED_IMPLEMENTED` | Etiquetado explícitamente como no-IA y no estéreo nativo |
+| Persistencia completa de configuración del reproductor | `VERIFIED_IMPLEMENTED` | Recuerda video, `300″`, distancia, `outputMode`, `inputLayout`, `aspectMode`, ambiente, `3DoF`, velocidad y perfil óptico tras cold restart |
+| Catálogo y lanzador de 14 APKs VR/3D/SBS vía `PackageManager` | `VERIFIED_IMPLEMENTED` | **`14/14`** detectados con iconos reales en Fold6 |
+| Barra inferior reactiva al scroll (`Inicio`, `Scanner`, `DTCs`, `Garage`, `PRO`) | `VERIFIED_IMPLEMENTED` | Visible en arranque limpio (ya no se oculta por `INSTITUTIONAL_DEPUTIES_SAFETY` fuera de rutas `safety*`); se oculta al deslizar arriba y reaparece al deslizar abajo |
+| Estéreo geométrico de dos cámaras por APK | `DOCUMENTED_ONLY` | No universal; cada port declara su clasificación honesta |
+
+---
+
+## 2. Verificación en hardware real — Galaxy Z Fold6 (`SM-F956B`, Android 17)
+
+- **Build & tests:** `:app:testDebugUnitTest --tests "com.elysium.vanguard.xr.XrStereoMathTest" --tests "com.elysium369.meet.safety.ui.SafetyPresentationModeStoreTest"` + `:app:assembleDebug` → **`BUILD SUCCESSFUL`**.
+- **Video de calibración propio:** `/sdcard/Movies/VanguardXR_SBS_Calibration_1080p.mp4` (`1920×1080 @ 60 fps`, Half-SBS) → `119.7 FPS GL`.
+- **Video real del usuario (`1280×720 · 23:17 · video/avc`):**
+  - Persistencia verificada tras `am force-stop` y arranque en frío.
+  - **`IA DEPTH · YT VR Óptico · 300″ (65° FOV) · 120.0 FPS GL · ZipDepth 76ms`** sin crashes ni errores GLSL.
+  - `VanguardXrZipDepth: ZipDepth model initialized in 34 ms`.
+- **Avances adicionales:** iconos reales `PackageManager`, `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`, patrón óptico interno sin video, 4 ambientes virtuales (`Espacio`, `Sala Oscura`, `Neón XR`, `OLED Puro`), `3DoF` rotacional opcional (`TYPE_ROTATION_VECTOR` con recentrado), velocidad `0.5×–2.0×`, y guardia térmica automática (`THERMAL_STATUS_SEVERE`).
+
+---
+
+## 3. Diagnóstico real de compatibilidad 16 KB en Android 17
+
+- **Causa exacta del aviso al cerrar/reabrir builds `debuggable`:**
+  - `useLegacyPackaging = true` (necesario porque `LocalShellManager` y `ElysiumInteractivePtySession` ejecutan `libproot.so`, `libproot_loader.so` y `libbusybox.so` desde `applicationInfo.nativeLibraryDir`) comprime todas las `.so` del APK, por lo que Android muestra *"Error desconocido"* en las 26 librerías válidas de 16 KB (incluida `libtensorflowlite_jni.so` de `litert:1.4.2`).
+  - 4 `.so` precompiladas tienen `PT_LOAD` de 4 KB: `libnode.so`, `libmlkit_google_ocr_pipeline.so`, `libbarhopper_v3.so` y la copia antigua de `libimage_processing_util_jni.so` en `jniLibs/arm64-v8a/` (mientras `camera-core-1.4.1` ya incluye una versión alineada a 16 KB).
+- **Mitigación aplicada sin borrar funcionalidades:** `android:pageSizeCompat="enabled"` en `AndroidManifest.xml` (verificado `pageSizeCompat=36` en `dumpsys package`).
+- **Pendiente para eliminar por completo el aviso (cuando el usuario lo autorice):** actualizar/recompilar `libnode.so` y MLKit a builds 16 KB, y evaluar sacar el runtime `proot`/`busybox`/`node` a un flavor separado de sideload.
+
+---
+
+## 4. Calibración óptica y anti-temblor verificada en v4 (`SM-F956B`, `2376×968`)
+
+- **Modo `YT VR Óptico` (`XrShaders.kt`):**
+  - Empatado a los píxeles medidos en `app.rvx.android.youtube.v3` (`yt_vr_front.png` y `yt_vr_live_now.png`): `inward = -uEyeSign * 0.06` (`lensCenter.x = 0.56` izq / `0.44` der), `lensRadius = 0.53 * clamp(uEyeScale, 0.88, 1.15)`, superelipse cúbica segura GLES 2.0 (`ax³ + ay³ ≤ 1.0`, sin `pow(0,3)`), sin aplastamiento horizontal `uEyeAspect`, viñeta sutil (`×0.35`), borde central recto y sin barra de estado ni desplazamiento por recorte de cámara (`mBounds=Rect(0, 0 - 2376, 968)`).
+  - Medición real en captura `v4_cur_screen.png` (`2376×968`, con `eyeScale = 0.94` guardado por el usuario):
+    - Ojo izquierdo: `90..1186 × 16..952` (`1096×936 px`)
+    - Ojo derecho: `1188..2286 × 16..952` (`1098×936 px`)
+    - Brecha central: **`2 px`** (idéntica a YouTube VR)
+    - Cobertura: **`92.4 %` ancho × `96.7 %` alto** (simetría lateral **`90 px` vs `89 px`**, delta `1 px`; YouTube VR mide `95.7 % × 99.8 %`). Con `eyeScale = 1.00` (nuevo default en `XrContracts.kt`) cubre `~96 % × 100 %`.
+  - Telemetría en vivo (`v4_yt_vr_hud.png`): **`IA DEPTH · YT VR Óptico · 300" (65° FOV) · 120.3 FPS GL · ZipDepth 82ms`**, inicialización ZipDepth en **`47 ms`**, cero errores GLSL ni crashes.
+- **Anti-temblor aplicado y compilado:**
+  - `DepthStereoRenderer.java`: cadencia **`200 ms`**, desenfoque espacial ponderado **3×3** antes de subir la textura, y suavizado temporal **EMA (`old = 0.75`, `new = 0.25`)** con reinicio limpio en corte de escena (mismo perfil temporal `old=0.75, cadence=200ms` observado en `ElysiumDepth` de YouTube VR).
+  - `VanguardXrGlView.kt`: filtro paso-bajos (`alpha = 0.10f`) y zona muerta (`0.0012f`) sobre `headPanX/Y` en modo `3DoF` para eliminar micro-temblor de mano/cabeza.
+  - `XrShaders.kt`: disparidad acotada (`0.012` en AI ZipDepth / `0.014` en heurístico) y eliminado el término extra `uStereoSeparation * 0.12` en modo de profundidad para evitar oscilación horizontal.
+## 5. Evolución v5 / v6 — Dos configuraciones independientes, HD 2.5D y fusión binocular verificada
+
+- **Configuración 1 — `YT VR Óptico` (`XrYtVrConfig`, independiente):**
+  - Costura central 100 % recta de `y = 0..H` (sin muesca negra arriba/abajo) + esquinas exteriores OLED redondeadas suaves.
+  - Controles propios persistidos: `lensFill` (`88%–116%`, default `108%`), `cornerRoundness` (`0.06–0.60`, default `0.22`), `vignetteStrength`, **`inwardOffset`** (`0.00–0.14`, default **`0.06`**).
+  - **Fix de fusión binocular (`v6`):** la medición en píxeles de las capturas mostró por qué `v5` perdió fusión en el Shinecon:
+    - YouTube VR (`yt_vr_front.png`): separación entre ojos **`930 px` (`39.1 %`)**
+    - Nuestra `v4`: **`1050 px` (`44.2 %`)**
+    - Nuestra `v5` sin `inwardOffset`: **`1164 px` (`49.0 %`)** (+114 px demasiado abierto → doble imagen)
+    - Restaurar `inwardOffset = 0.06` devuelve **`~1046 px` (`44.0 %`)** y expone chips rápidos `IPD- / IPD 06 / IPD 08 / IPD 10` (`~950 px` en `IPD 10`) dentro del reproductor.
+- **Configuración 2 — `Sala IMAX Virtual 300″` (`XrImaxConfig`, independiente):**
+  - Auditorio 3D procedural en tiempo real (`XrShaders.kt`) sin assets pesados ni nube: pantalla gigante curva cilíndrica, techo con bafles acústicos, paneles laterales acanalados, butacas escalonadas, suelo reflectante con tiras LED de pasillo e iluminación **Ambilight real muestreada de los 4 bordes del video**.
+  - Controles propios persistidos: `screenSize` (`120″/200″/300″`), `seatingRow` (`Primera Fila / Centro / Balcón`), `theme` (`IMAX Láser / Sala Oscura / Cúpula Espacio / Arena Neón XR / Negro OLED`), `curvature`, `ambilightBounce` y `dualEyeSbs`.
+  - **Fix de fusión en `IMAX Dual SBS` (`v6`):** convergencia `0.11` en coords `[-1, +1]` (mismo punto focal `~1050 px` que `YT VR Óptico`).
+- **Mejora del efecto 3D y reconstrucción total de `2.5D GPU` (`XrDepthPreset` + `estimateHdDepth25D`):**
+  - **Bug corregido en `v5`:** el `vertPrior` previo estaba invertido (ponía el cielo cerca y el piso lejos).
+  - Nuevo estimador multi-prior a 120 FPS: perspectiva suelo/cielo corregida, domo focal central, contraste de textura multiescala (foco vs bokeh), saturación/calidez atmosférica con penalización de cielo frío, refinamiento horizontal de 3 muestras, amortiguación de halos en siluetas y **Contrast-Adaptive Sharpening (`CAS`)**.
+  - Presets persistidos con 1 toque en el HUD (`3D SUAVE`, `3D BAL`, `3D PLUS`, `3D MAX`) + sliders de `depthIntensity`, `depthContrast` y `edgePop`.
+- Toda confirmación final de fusión binocular y comodidad ocular requiere prueba física dentro del visor **Shinecon**.

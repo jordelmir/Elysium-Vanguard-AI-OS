@@ -194,6 +194,33 @@ evidencia remota de PostgreSQL.
   - Botones de acción directa: "Abrir GitHub" con intent nativo y "Copiar Enlace".
   - Instrucciones guiadas para permisos de macOS (Grabación de pantalla y Accesibilidad) y emparejamiento con PIN de 6 dígitos.
 
+### Vanguard XR Experience Center (100 % local, sin nube)
+
+Accesible desde **Acciones rápidas → Vanguard XR** (`MeetDestinations.VANGUARD_XR`), con diseño de consola de nueva generación y ejecución íntegramente local:
+
+- **Dos configuraciones de visualización independientes y persistidas:**
+  - **`YT VR Óptico` (`XrYtVrConfig`):** costura central 100 % recta de arriba abajo, esquinas exteriores OLED redondeadas, llenado ajustable (`88%–116%`), viñeta y control rápido **`IPD- / IPD 06 / IPD 08 / IPD 10`** para fusión binocular en visores Shinecon.
+  - **`Sala IMAX Virtual 300″` (`XrImaxConfig`):** auditorio 3D procedural en tiempo real con pantalla gigante curva (`120″/200″/300″`), filas (`Primera Fila / Centro / Balcón`), 5 diseños de sala, butacas escalonadas, reflejo en suelo e iluminación **Ambilight real** muestreada del video (salida `SBS` o `2D`).
+- **Motor estéreo híbrido (sin exagerar capacidades):**
+  - Formatos nativos Half/Full **SBS** y **Top-Bottom**.
+  - **IA monocular `ZipDepth`** (`zipdepth_256_int8dr.tflite`, MIT + `litert:1.4.2`, Apache-2.0): cadencia `200 ms`, desenfoque espacial 3×3 y suavizado temporal EMA (`old = 0.75`) con reinicio en corte de escena.
+  - **HD `2.5D GPU`:** estimador multi-prior corregido (suelo/cielo, domo focal, detalle multiescala, atmósfera, refinamiento horizontal y nitidez adaptativa `CAS`).
+  - Presets de 1 toque para efecto 3D (`3D SUAVE`, `3D BAL`, `3D PLUS`, `3D MAX`) + `3DoF` rotacional filtrado + guardia térmica automática.
+- **Biblioteca y lanzador VR:** descubrimiento real vía `PackageManager` de 14 APKs VR/3D/SBS instalados con sus iconos reales y clasificación honesta.
+- **Persistencia completa y pantalla completa real:** recuerda video, tamaño, distancia, modo, layout, ambiente, `3DoF`, velocidad y perfil óptico; usa `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` y omite padding de `Scaffold`.
+- Ver detalles y mediciones reales en Galaxy Z Fold6 (`120.3 FPS GL`): [docs/xr/VANGUARD_XR_ARCHITECTURE.md](docs/xr/VANGUARD_XR_ARCHITECTURE.md).
+
+### Elysium Record Shield — Grabación Dual, Exportación Local y Persistencia
+
+Accesible desde **Acciones rápidas → Elysium RecordShield** (`MeetDestinations.RECORD_SHIELD`):
+
+- **Grabación dual de 2 niveles (`REAR` + `FRONT`):** intenta apertura simultánea directa con `Camera2` (verificada en vivo en Galaxy Z Fold6 abriendo `cameraId=0` y `cameraId=1` a la vez) y cuenta con fallback automático alternado (`REAR ⇄ FRONT`) si el HAL del dispositivo la rechaza. Genera **2 registros/carpetas/MP4 individuales** vinculados por `sessionId` y sidecars **`metadata_rear.json` / `metadata_front.json`** con rol, resolución, `hasAudio` y SHA-256.
+- **Room `v1 → v2` sin pérdida:** migración `MIGRATION_1_2` con columnas `camera_role`, `session_id` y `description`.
+- **Descarga local (`GUARDAR EN TEL.`) y `COMPARTIR`:** exportación vía `MediaStore` a `Movies/ElysiumRecordShield` con metadatos `REAR`/`FRONT`, y `FileProvider` reparado (`recordshield_recordings` / `recordshield_share`) con `ClipData` y permisos de lectura.
+- **Permisos, batería 1 toque y background blindado:** tarjeta de permisos en vivo, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` con redirección directa de 1 toque, `android:stopWithTask="false"` en servicios de primer plano (`RecordingService`, OBD, llamadas, ubicación y terminal), `onTaskRemoved()`, y `launchMode="singleTop"` + `alwaysRetainTaskState="true"` + `configChanges` en `MainActivity` para evitar reinicios al volver del Home del teléfono o plegar/rotar el equipo.
+- **Navegación inferior reactiva al scroll:** la barra inferior (`Inicio`, `Scanner`, `DTCs`, `Garage`, `PRO`) se mantiene visible en pantallas pequeñas (scope de `hideForInstitutionalChrome` limitado a `safety*`), ocultándose al deslizar hacia arriba y reapareciendo al deslizar hacia abajo.
+- Ver arquitectura y evidencia: [docs/recordshield/RECORD_SHIELD_DUAL_AND_BACKGROUND.md](docs/recordshield/RECORD_SHIELD_DUAL_AND_BACKGROUND.md).
+
 ## Arquitectura de verdad
 
 ```text
@@ -272,6 +299,8 @@ tools/                           Verificadores y utilidades de release
 - [Hardening de autoridad 4.26.1](docs/releases/2026-09-20-elysium-vanguard-ai-os-4.26.1-authority-hardening.md)
 - [Comercio Local y Delivery Triangular V1](docs/commerce/MEET_LOCAL_COMMERCE_AND_DELIVERY_V1.md)
 - [Release 4.27.0 — Comercio Local, Delivery y Hub de Servicios Activos](docs/releases/2026-09-25-elysium-vanguard-ai-os-4.27.0-commerce-and-active-services.md)
+- [Vanguard XR Experience Center — Arquitectura y evidencia Fold6](docs/xr/VANGUARD_XR_ARCHITECTURE.md)
+- [Elysium Record Shield — Grabación dual, exportación local y background](docs/recordshield/RECORD_SHIELD_DUAL_AND_BACKGROUND.md)
 
 ## Descarga y Releases
 

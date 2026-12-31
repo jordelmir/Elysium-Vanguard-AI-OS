@@ -159,7 +159,10 @@ private fun Recording.toEntity() = RecordingEntity(
     startedAt = startedAt,
     endedAt = endedAt,
     totalChunks = totalChunks,
-    totalSizeBytes = totalSizeBytes
+    totalSizeBytes = totalSizeBytes,
+    cameraRole = cameraRole.value,
+    sessionId = sessionId,
+    description = description
 )
 
 private fun RecordingEntity.toDomain() = Recording(
@@ -170,7 +173,10 @@ private fun RecordingEntity.toDomain() = Recording(
     startedAt = startedAt,
     endedAt = endedAt,
     totalChunks = totalChunks,
-    totalSizeBytes = totalSizeBytes
+    totalSizeBytes = totalSizeBytes,
+    cameraRole = CameraRole.fromValue(cameraRole),
+    sessionId = sessionId,
+    description = description
 )
 
 private fun EvidenceChunk.toEntity() = ChunkEntity(
