@@ -113,6 +113,22 @@ fun HomeClassicScreen(
     }
 
     val scrollState = rememberScrollState()
+    val setBottomBarVisible = com.elysium369.meet.LocalBottomBarVisible.current
+    LaunchedEffect(scrollState, setBottomBarVisible) {
+        if (setBottomBarVisible == null) return@LaunchedEffect
+        var lastOffset = scrollState.value
+        snapshotFlow { scrollState.value }.collect { current ->
+            val delta = current - lastOffset
+            if (current <= 4) {
+                setBottomBarVisible(true)
+            } else if (delta > 8) {
+                setBottomBarVisible(false)
+            } else if (delta < -8) {
+                setBottomBarVisible(true)
+            }
+            lastOffset = current
+        }
+    }
     var showThemeCustomizer by remember { mutableStateOf(false) }
     var showExperienceDialog by remember { mutableStateOf(false) }
 
@@ -676,6 +692,7 @@ fun HomeClassicScreen(
                 add(Triple("🔊", "SupremeBass Neon", MeetColors.cyberCyan) to MeetDestinations.SUPREME_BASS)
                 add(Triple("🐉", "DragonCalc Elysium", MeetColors.neonGreen) to MeetDestinations.DRAGON_CALC)
                 add(Triple("🎮", "Elysium Nexus Control", MeetColors.cyberCyan) to MeetDestinations.NEXUS_CONTROL)
+                add(Triple("🥽", "Vanguard XR", MeetColors.cyberCyan) to MeetDestinations.VANGUARD_XR)
                 add(Triple("🗂️", "Elysium FileManager", MeetColors.neonGreen) to MeetDestinations.FILE_MANAGER)
                 add(Triple("🎥", "Elysium RecordShield", MeetColors.warning) to MeetDestinations.RECORD_SHIELD)
                 add(Triple("💬", "Mensajes", MeetColors.cyberCyan) to MeetDestinations.MESSAGES)

@@ -70,6 +70,7 @@ object MeetDestinations {
     const val SCREEN_MIRROR = "elysium_screen_mirror"
     const val FILE_MANAGER = "elysium_file_manager"
     const val RECORD_SHIELD = "elysium_record_shield"
+    const val VANGUARD_XR = "vanguard_xr"
 
     // ELYSIUM LINKSPHERE (Universal Social Link Layer)
     const val LINKSPHERE = "linksphere"
