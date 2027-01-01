@@ -33,12 +33,12 @@ public final class DepthStereoRenderer {
     private static final int W = 256;
     private static final int H = 256;
     private static final int PIXELS = W * H;
-    // Balanced continuous pipelining (65 ms ≈ 15 Hz) with heavy anti-tremor temporal damping
-    // so depth never boils or oscillates between 24 FPS video frames.
+    // Shot-locked hydraulic damping (65 ms ≈ 15 Hz): keeps the zero-parallax screen plane
+    // bolted rock-solid during pans, flashes, and dialogue — zero swimming or micro-snaps.
     private static final long UPDATE_PERIOD_MS = 65L;
-    private static final float TEMPORAL_BLEND_OLD_STATIC = 0.90f;
-    private static final float TEMPORAL_BLEND_OLD_MOTION = 0.48f;
-    private static final float DEPTH_DEADZONE = 0.018f;
+    private static final float TEMPORAL_BLEND_OLD_STATIC = 0.92f;
+    private static final float TEMPORAL_BLEND_OLD_MOTION = 0.62f;
+    private static final float MAX_DEPTH_SLEW_PER_UPDATE = 0.022f;
     private static final float[] LUMA_RANGE_LUT = new float[256];
     private static final String MODEL_ASSET = "elysium_depth/zipdepth_256_int8dr.tflite";
 
@@ -293,10 +293,11 @@ public final class DepthStereoRenderer {
                 stableMedian = median;
                 stableHigh = high;
             } else {
-                // Smooth slower exposure-style tracking stops continuous pumping / breathing.
+                // Shot-locked exposure tracking (4.5 s time constant): prevents continuous
+                // zero-parallax swimming when actors move or lights flash inside the same shot.
                 long elapsedMs = Math.max(1L, nowMs - calibrationUpdatedMs);
-                float alpha = (float) (1.0 - Math.exp(-elapsedMs / 1400.0));
-                alpha = Math.max(0.025f, Math.min(0.14f, alpha));
+                float alpha = (float) (1.0 - Math.exp(-elapsedMs / 4500.0));
+                alpha = Math.max(0.006f, Math.min(0.035f, alpha));
                 stableLow += alpha * (low - stableLow);
                 stableMedian += alpha * (median - stableMedian);
                 stableHigh += alpha * (high - stableHigh);
@@ -329,10 +330,9 @@ public final class DepthStereoRenderer {
             // on the CPU in half the time so the GPU shader only needs 1-tap GL_LINEAR (120 FPS!).
             runJointBilateral(norm, refinedBuf, guideLuma, 2);
 
-            // 3) Smart hysteresis temporal EMA stabilization:
-            //    Static pixels lock ultra-tight (keep=0.86 -> ZERO wobble/shimmer!);
-            //    Moving silhouettes snap cleanly (keep=0.14 -> minimal lag!);
-            //    Tiny luminance jitter (<8) is ignored completely (kills anime line boiling!).
+            // 3) Smooth hydraulic temporal stabilization + velocity slew-rate limiter:
+            //    NO hard deadzone cliff (which snapped pixels when crossed); instead every pixel
+            //    moves smoothly toward the new depth capped at ±0.022/update unless a real shot cut occurs.
             float[] prev = previousDepthSmoothed;
             int[] prevLuma = previousFullLuma;
             if (prev == null || prevLuma == null || sceneCut) {
@@ -341,15 +341,16 @@ public final class DepthStereoRenderer {
             } else {
                 for (int i = 0; i < PIXELS; i++) {
                     int diff = Math.abs(guideLuma[i] - prevLuma[i]);
-                    float dDelta = Math.abs(refinedBuf[i] - prev[i]);
-                    // Hard deadzone suppresses H.264/anime compression noise boiling (zero micro-tremor).
-                    if (diff < 18 && dDelta < DEPTH_DEADZONE) {
-                        prevLuma[i] = guideLuma[i];
-                        continue;
-                    }
-                    float motion = Math.max(0f, Math.min(1f, (diff - 18f) / 40f));
+                    float motion = Math.max(0f, Math.min(1f, (diff - 10f) / 48f));
                     float keep = TEMPORAL_BLEND_OLD_STATIC + motion * (TEMPORAL_BLEND_OLD_MOTION - TEMPORAL_BLEND_OLD_STATIC);
-                    prev[i] = prev[i] * keep + refinedBuf[i] * (1.0f - keep);
+                    float blended = prev[i] * keep + refinedBuf[i] * (1.0f - keep);
+                    float delta = blended - prev[i];
+                    if (delta > MAX_DEPTH_SLEW_PER_UPDATE) {
+                        delta = MAX_DEPTH_SLEW_PER_UPDATE;
+                    } else if (delta < -MAX_DEPTH_SLEW_PER_UPDATE) {
+                        delta = -MAX_DEPTH_SLEW_PER_UPDATE;
+                    }
+                    prev[i] = prev[i] + delta;
                     prevLuma[i] = guideLuma[i];
                 }
             }
@@ -465,8 +466,9 @@ public final class DepthStereoRenderer {
         if (old == null) return false;
         float meanDiff = totalDifference / (float) luma.length;
         float changedRatio = majorChanged / (float) luma.length;
-        // Catch both abrupt cuts (high mean diff) and fast anime/action camera switches.
-        return meanDiff > 28.0f || changedRatio > 0.36f;
+        // Require BOTH large mean luma jump AND majority of tiles changed so anime flashes
+        // and rapid pans NEVER trigger false shot-plane snaps.
+        return meanDiff > 48.0f && changedRatio > 0.50f;
     }
 
     private Interpreter getInterpreter() throws Exception {

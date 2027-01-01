@@ -27,6 +27,11 @@ import com.elysium.vanguard.xr.core.XrTab
 import com.elysium.vanguard.xr.core.XrYtVrConfig
 import com.elysium.vanguard.xr.diagnostics.XrDiagnosticsReport
 import com.elysium.vanguard.xr.gaming.XrGameCatalog
+import com.elysium.vanguard.xr.launcher.XrDiscoveredApp
+import com.elysium.vanguard.xr.launcher.XrLauncherDiscovery
+import com.elysium.vanguard.xr.launcher.XrLauncherFilter
+import com.elysium.vanguard.xr.launcher.XrLauncherSessionStore
+import com.elysium.vanguard.xr.launcher.XrSessionRecord
 import com.elysium.vanguard.xr.media.XrMediaInspector
 import com.elysium.vanguard.xr.renderer.XrPlaybackSnapshot
 import com.elysium.vanguard.xr.renderer.XrRenderParams
@@ -63,6 +68,10 @@ data class VanguardXrUiState(
     val library: List<XrMediaItem> = emptyList(),
     val selectedMedia: XrMediaItem? = null,
     val games: List<XrInstalledGameStatus> = emptyList(),
+    val launcherApps: List<XrDiscoveredApp> = emptyList(),
+    val launcherFilter: XrLauncherFilter = XrLauncherFilter.VR_ADAPTERS,
+    val launcherQuery: String = "",
+    val isDefaultHomeRoleHeld: Boolean = false,
     val playback: XrPlaybackSnapshot = XrPlaybackSnapshot(),
     val isFullscreenPlayerOpen: Boolean = false,
     val lastError: XrError? = null,
@@ -88,6 +97,7 @@ data class VanguardXrUiState(
 
 class VanguardXrViewModel(application: Application) : AndroidViewModel(application) {
     private val store = XrPreferencesStore(application)
+    private val launcherStore = XrLauncherSessionStore(application)
     private val initialLibrary = store.loadLibrary()
     private val initialLastUri = store.loadLastMediaUri()
     private val _uiState = MutableStateFlow(
@@ -126,6 +136,8 @@ class VanguardXrViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch(Dispatchers.IO) {
             val caps = XrDeviceCapabilitiesProbe.probe(ctx)
             val games = XrGameCatalog.discoverInstalled(ctx)
+            val launcherApps = XrLauncherDiscovery.discoverAllApps(ctx, launcherStore)
+            val homeRoleHeld = XrLauncherDiscovery.isDefaultHomeRoleHeld(ctx)
             val telemetry = XrDeviceCapabilitiesProbe.sampleTelemetry(
                 context = ctx,
                 gpuRenderer = _uiState.value.telemetry.gpuRenderer,
@@ -137,6 +149,8 @@ class VanguardXrViewModel(application: Application) : AndroidViewModel(applicati
                 it.copy(
                     capabilities = caps,
                     games = games,
+                    launcherApps = launcherApps,
+                    isDefaultHomeRoleHeld = homeRoleHeld,
                     telemetry = telemetry,
                     runtimeState = if (it.selectedMedia != null) it.runtimeState else XrRuntimeState.READY,
                 )
@@ -428,7 +442,83 @@ class VanguardXrViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(telemetry = sampled) }
     }
 
+    fun setLauncherFilter(filter: XrLauncherFilter) {
+        _uiState.update { it.copy(launcherFilter = filter) }
+    }
+
+    fun setLauncherQuery(query: String) {
+        _uiState.update { it.copy(launcherQuery = query) }
+    }
+
+    fun toggleLauncherFavorite(packageName: String) {
+        val nextFavs = launcherStore.toggleFavorite(packageName)
+        _uiState.update { state ->
+            state.copy(
+                launcherApps = state.launcherApps
+                    .map { it.copy(isFavorite = it.packageName in nextFavs) }
+                    .sortedWith(
+                        compareByDescending<XrDiscoveredApp> { it.isFavorite }
+                            .thenByDescending { it.isVerifiedCatalogEntry }
+                            .thenByDescending { it.isOriginalInstalled }
+                            .thenBy { it.title.lowercase() }
+                    )
+            )
+        }
+    }
+
+    fun toggleLauncherPhysicalVerification(app: XrDiscoveredApp) {
+        val state = _uiState.value
+        val deviceModel = state.capabilities?.let { "${it.manufacturer} ${it.model}" } ?: android.os.Build.MODEL
+        val updated = launcherStore.togglePhysicalVerification(app, state.opticalProfile.id, deviceModel)
+        _uiState.update { s ->
+            s.copy(
+                launcherApps = s.launcherApps.map {
+                    if (it.packageName == app.packageName) it.copy(lastSession = updated) else it
+                },
+                statusBanner = if (updated.physicallyVerifiedInHeadset) {
+                    "Verificación física marcada: ${app.title} (${state.opticalProfile.name})"
+                } else {
+                    "Verificación física retirada: ${app.title}"
+                },
+            )
+        }
+    }
+
+    fun launchLauncherApp(app: XrDiscoveredApp): Boolean {
+        val ok = XrGameCatalog.launchGame(getApplication(), app.packageName)
+        if (ok) {
+            val state = _uiState.value
+            val deviceModel = state.capabilities?.let { "${it.manufacturer} ${it.model}" } ?: android.os.Build.MODEL
+            val rec = XrSessionRecord(
+                packageName = app.packageName,
+                versionCode = app.fingerprint.versionCode,
+                capabilityUsed = app.resolvedCapability,
+                strategyUsed = app.resolvedStrategy,
+                launchedAtEpochMs = System.currentTimeMillis(),
+                deviceModel = deviceModel,
+                opticalProfileId = state.opticalProfile.id,
+                physicallyVerifiedInHeadset = app.lastSession?.physicallyVerifiedInHeadset ?: false,
+            )
+            launcherStore.recordSession(rec)
+            _uiState.update { s ->
+                s.copy(
+                    launcherApps = s.launcherApps.map {
+                        if (it.packageName == app.packageName) it.copy(lastSession = rec) else it
+                    },
+                    statusBanner = "Iniciando ${app.title} · ${app.resolvedCapability.badge} (${app.resolvedStrategy.badge})",
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(statusBanner = "No se pudo abrir ${app.packageName} desde este dispositivo.")
+            }
+        }
+        return ok
+    }
+
     fun launchGame(packageName: String): Boolean {
+        val matched = _uiState.value.launcherApps.firstOrNull { it.packageName == packageName }
+        if (matched != null) return launchLauncherApp(matched)
         val ok = XrGameCatalog.launchGame(getApplication(), packageName)
         if (!ok) {
             _uiState.update {

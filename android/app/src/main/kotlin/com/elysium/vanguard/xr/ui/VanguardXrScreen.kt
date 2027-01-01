@@ -53,6 +53,9 @@ import com.elysium.vanguard.xr.core.XrOpticalProfile
 import com.elysium.vanguard.xr.core.XrOutputMode
 import com.elysium.vanguard.xr.core.XrPerformanceProfile
 import com.elysium.vanguard.xr.core.XrTab
+import com.elysium.vanguard.xr.launcher.StereoCapability
+import com.elysium.vanguard.xr.launcher.XrAdapterStrategy
+import com.elysium.vanguard.xr.launcher.XrLauncherFilter
 import com.elysium.vanguard.xr.stereo.XrGiantScreenMath
 import com.elysium.vanguard.xr.stereo.XrStereoMath
 import java.util.Locale
@@ -217,9 +220,8 @@ fun VanguardXrScreen(
                     onImportVideo = openPicker,
                 )
                 XrTab.GAMING -> XrGamingTab(
-                    games = state.games,
-                    onLaunch = { xrViewModel.launchGame(it) },
-                    onOpenInfo = { xrViewModel.openGameInfo(it) },
+                    state = state,
+                    viewModel = xrViewModel,
                 )
                 XrTab.MEDIA_LAB -> XrMediaLabTab(
                     state = state,
@@ -1116,102 +1118,240 @@ private fun XrStereoStudioTab(
 
 @Composable
 private fun XrGamingTab(
-    games: List<XrInstalledGameStatus>,
-    onLaunch: (String) -> Unit,
-    onOpenInfo: (String) -> Unit,
+    state: VanguardXrUiState,
+    viewModel: VanguardXrViewModel,
 ) {
-    var onlyInstalled by remember { mutableStateOf(false) }
-    val filtered = remember(games, onlyInstalled) {
-        if (onlyInstalled) games.filter { it.isInstalled } else games
+    val allApps = state.launcherApps
+    val query = state.launcherQuery.trim().lowercase(Locale.ROOT)
+    val filtered = remember(allApps, state.launcherFilter, query) {
+        allApps.filter { app ->
+            val filterOk = when (state.launcherFilter) {
+                XrLauncherFilter.VR_ADAPTERS -> app.isVerifiedCatalogEntry
+                XrLauncherFilter.INSTALLED -> app.isOriginalInstalled
+                XrLauncherFilter.ALL_APPS -> true
+                XrLauncherFilter.FAVORITES -> app.isFavorite
+            }
+            val queryOk = query.isEmpty() ||
+                app.title.lowercase(Locale.ROOT).contains(query) ||
+                app.packageName.lowercase(Locale.ROOT).contains(query)
+            filterOk && queryOk
+        }
     }
+    val installedVrCount = remember(allApps) { allApps.count { it.isVerifiedCatalogEntry && it.isOriginalInstalled } }
+    val totalVrCount = remember(allApps) { allApps.count { it.isVerifiedCatalogEntry } }
+    val installedTotal = remember(allApps) { allApps.count { it.isOriginalInstalled } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // ── Vanguard XR Launcher Command Header (honest 3-route architecture) ──
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                XrChoiceChip("Todos (${games.size})", !onlyInstalled, NeonCyan) { onlyInstalled = false }
-                XrChoiceChip("Instalados (${games.count { it.isInstalled }})", onlyInstalled, NeonEmerald) { onlyInstalled = true }
+            XrSectionCard(title = "VANGUARD XR LAUNCHER · BIBLIOTECA Y ADAPTADORES") {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    XrPill("$installedVrCount/$totalVrCount VR", NeonEmerald)
+                    XrPill("$installedTotal APKs", NeonCyan)
+                    XrPill(
+                        if (state.isDefaultHomeRoleHeld) "ROLE_HOME ACTIVO" else "ROLE_HOME OPCIONAL",
+                        if (state.isDefaultHomeRoleHeld) NeonEmerald else NeonViolet,
+                    )
+                }
+                Text(
+                    "Perfil óptico activo: ${state.opticalProfile.name} (${state.opticalProfile.viewerModelLabel}). Cada APK se resuelve por paquete, versión, firma SHA-256 y ABI — sin fingir estéreo nativo cuando no existe adaptador verificado.",
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+                OutlinedTextField(
+                    value = state.launcherQuery,
+                    onValueChange = { viewModel.setLauncherQuery(it) },
+                    singleLine = true,
+                    placeholder = { Text("Buscar APK o paquete...", color = TextMuted, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (state.launcherQuery.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.setLauncherQuery("") }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Limpiar", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        unfocusedBorderColor = CardBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    XrLauncherFilter.entries.forEach { f ->
+                        val count = when (f) {
+                            XrLauncherFilter.VR_ADAPTERS -> totalVrCount
+                            XrLauncherFilter.INSTALLED -> installedTotal
+                            XrLauncherFilter.ALL_APPS -> allApps.size
+                            XrLauncherFilter.FAVORITES -> allApps.count { it.isFavorite }
+                        }
+                        XrChoiceChip("${f.label} ($count)", state.launcherFilter == f, NeonCyan) {
+                            viewModel.setLauncherFilter(f)
+                        }
+                    }
+                }
             }
         }
-        items(filtered, key = { it.entry.id }) { status ->
+
+        // ── Honest Android 3-Route Compatibility Card ──
+        item {
+            XrSectionCard(title = "ARQUITECTURA ANDROID (SIN FALSAS PROMESAS)") {
+                XrStatusLine("Ruta A · Adaptador en proceso (14 perfiles)", "PRODUCCIÓN", NeonEmerald)
+                XrStatusLine("Ruta B · MediaProjection (ventana autorizada)", "EXPERIMENTAL", NeonAmber)
+                XrStatusLine("Ruta C · Privilegios OEM / SurfaceFlinger", "SOLO I+D", TextMuted)
+            }
+        }
+
+        items(filtered, key = { it.packageName }) { app ->
+            val capAccent = when (app.resolvedCapability) {
+                StereoCapability.NATIVE_STEREO, StereoCapability.XR_NATIVE -> NeonEmerald
+                StereoCapability.DEPTH_BUFFER_25D -> NeonCyan
+                StereoCapability.ESTIMATED_DEPTH_25D -> NeonViolet
+                StereoCapability.FLAT_SBS -> NeonAmber
+                StereoCapability.MONO -> TextMuted
+            }
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = if (status.isInstalled) CardBgElevated else CardBg,
-                border = BorderStroke(1.dp, if (status.isInstalled) NeonCyan.copy(alpha = 0.35f) else CardBorder),
+                color = if (app.isOriginalInstalled) CardBgElevated else CardBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (app.isAdaptedVariantInstalled) NeonCyan.copy(alpha = 0.42f) else CardBorder,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (status.isInstalled) {
-                            XrAppIcon(packageName = status.entry.packageName, size = 42.dp)
+                        if (app.isOriginalInstalled) {
+                            XrAppIcon(packageName = app.packageName, size = 42.dp)
                         }
-                        Text(
-                            status.entry.title,
-                            color = TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                app.title,
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(app.packageName, color = NeonCyan, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        IconButton(
+                            onClick = { viewModel.toggleLauncherFavorite(app.packageName) },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                if (app.isFavorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                                contentDescription = "Favorito",
+                                tint = if (app.isFavorite) NeonAmber else TextMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    // 4 Strictly Separated Evidence States
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        XrPill(if (app.isOriginalInstalled) "INSTALADA" else "NO INSTALADA", if (app.isOriginalInstalled) NeonEmerald else TextMuted)
+                        XrPill(if (app.isAdaptedVariantInstalled) "ADAPTADOR ACTIVO" else "SIN ADAPTADOR", if (app.isAdaptedVariantInstalled) NeonCyan else TextMuted)
+                        XrPill(app.resolvedCapability.badge, capAccent)
                         XrPill(
-                            if (status.isInstalled) "INSTALADO" else "NO INSTALADO",
-                            if (status.isInstalled) NeonEmerald else TextMuted,
+                            if (app.lastSession?.physicallyVerifiedInHeadset == true) "VERIFICADA VISOR" else "PEND. VISOR",
+                            if (app.lastSession?.physicallyVerifiedInHeadset == true) NeonEmerald else NeonAmber,
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        XrPill(status.entry.stereoClassification.label, NeonAmber)
-                        if (status.isInstalled && status.apkSizeBytes > 0L) {
-                            XrPill(String.format(Locale.US, "%.1f MB", status.apkSizeBytes / 1048576f), NeonViolet)
-                        }
-                    }
-                    Text(status.entry.packageName, color = NeonCyan, fontSize = 10.sp)
-                    if (status.isInstalled) {
+
+                    // Cryptographic Fingerprint & Strategy
+                    if (app.isOriginalInstalled) {
+                        val shaShort = app.fingerprint.signingCertificateSha256.take(10).ifEmpty { "N/D" }
+                        val abiText = app.fingerprint.supportedAbis.joinToString(",").ifEmpty { "ABI N/D" }
+                        val sizeText = if (app.apkSizeBytes > 0L) String.format(Locale.US, " · %.1f MB", app.apkSizeBytes / 1048576f) else ""
                         Text(
-                            "Versión: ${status.versionName ?: "N/D"} (code ${status.versionCode}) · ${status.entry.rendererHint}",
+                            "v${app.fingerprint.versionName ?: "N/D"} (${app.fingerprint.versionCode}) · $abiText · SHA ${shaShort}…$sizeText",
                             color = TextMuted,
-                            fontSize = 11.sp,
+                            fontSize = 10.sp,
                         )
                     }
-                    status.supportInstalled?.let { ok ->
+                    Text(
+                        "${app.resolvedStrategy.badge} · ${app.resolvedCapability.label}",
+                        color = capAccent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    app.fingerprintMatchWarning?.let { warn ->
+                        Text("⚠ $warn", color = NeonAmber, fontSize = 10.sp)
+                    }
+                    app.supportInstalled?.let { ok ->
                         Text(
-                            "Soporte (${status.entry.supportPackageName}): ${if (ok) "instalado" else "ausente"}",
+                            "Soporte (${app.supportPackageName}): ${if (ok) "instalado" else "ausente"}",
                             color = if (ok) NeonEmerald else NeonAmber,
                             fontSize = 10.sp,
                         )
                     }
-                    Text(status.entry.honestNotes, color = Color(0xFFB5C7E8), fontSize = 11.sp, lineHeight = 15.sp)
-                    if (status.isInstalled) {
+                    Text(app.honestNotes, color = Color(0xFFB5C7E8), fontSize = 11.sp, lineHeight = 15.sp)
+
+                    if (app.isOriginalInstalled) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             Button(
-                                onClick = { onLaunch(status.entry.packageName) },
-                                enabled = status.canLaunch,
+                                onClick = { viewModel.launchLauncherApp(app) },
+                                enabled = app.canLaunch,
                                 colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
                                 shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("ABRIR", fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                Text(
+                                    if (app.resolvedStrategy == XrAdapterStrategy.IN_PROCESS_ADAPTER) "ABRIR EN XR" else "ABRIR",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Black,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                             OutlinedButton(
-                                onClick = { onOpenInfo(status.entry.packageName) },
+                                onClick = { viewModel.toggleLauncherPhysicalVerification(app) },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (app.lastSession?.physicallyVerifiedInHeadset == true) NeonEmerald else CardBorder,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    if (app.lastSession?.physicallyVerifiedInHeadset == true) "✓ VISOR" else "VERIF.",
+                                    color = if (app.lastSession?.physicallyVerifiedInHeadset == true) NeonEmerald else TextPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.openGameInfo(app.packageName) },
                                 border = BorderStroke(1.dp, CardBorder),
                                 shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             ) {
-                                Text("INFO", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("INFO", color = TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
