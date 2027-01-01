@@ -608,8 +608,8 @@ private class XrVideoRenderer(
         )
         // Scale to balanced zero-mean screen-plane half-disparity (<= 0.018 => ±18px per eye on 1080p)
         // so foreground pops OUT and background recedes DEEP without painful constant offset.
-        val presetGain = (profile.depthIntensity / 0.022f).coerceIn(0.45f, 1.35f)
-        val safeMaxParallax = (budgetCapUv * 0.52f * presetGain).coerceIn(0.005f, 0.018f)
+        val presetGain = (profile.depthIntensity / 0.022f).coerceIn(0.45f, 1.30f)
+        val safeMaxParallax = (budgetCapUv * 0.48f * presetGain).coerceIn(0.005f, 0.015f)
 
         GLES20.glUniform1f(uGiantScale, giantScale)
         GLES20.glUniform1f(uGiantCurvature, if (eco) 0f else giantCfg.screenCurvature)

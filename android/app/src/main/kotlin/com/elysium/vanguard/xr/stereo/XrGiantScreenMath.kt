@@ -129,9 +129,9 @@ object XrGiantScreenMath {
      */
     fun computeAspectLockedGiantScale(diagonalFovDeg: Float): Float {
         val safeFov = diagonalFovDeg.coerceIn(MIN_DIAG_FOV_DEG, MAX_DIAG_FOV_DEG)
-        // 46° = crisp ~0.82x (never shrunk to a blurry postage stamp), 60° = 0.96x, 75° = 1.06x, 90° = 1.14x
+        // 46° = crisp ~0.82x, 60° = 0.90x, 75° = 0.96x, 90° = 1.00x (zero center-seam clipping/rivalry!)
         val t = (safeFov - 46.1f) / (90f - 46.1f)
-        return (0.82f + t * 0.32f).coerceIn(0.68f, 1.18f)
+        return (0.82f + t * 0.18f).coerceIn(0.68f, 1.00f)
     }
 
     /** Compute physical virtual screen dimensions & angular subtense from diagonal FOV + distance. */
