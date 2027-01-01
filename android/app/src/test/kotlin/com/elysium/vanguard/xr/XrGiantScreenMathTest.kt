@@ -161,4 +161,22 @@ class XrGiantScreenMathTest {
         assertTrue(s46 < s60 && s60 < s75 && s75 < s90)
         assertTrue(s90 <= 1.18f)
     }
+
+    @Test
+    fun `angular disparity budget stays inside comfort zone and adapts across FOV`() {
+        val uv46 = XrGiantScreenMath.computeSafeMaxParallaxUv(
+            screenHorizontalFovDeg = 40.6f,
+            maxDisparityArcmin = 48f,
+        )
+        val uv90 = XrGiantScreenMath.computeSafeMaxParallaxUv(
+            screenHorizontalFovDeg = 82.0f,
+            maxDisparityArcmin = 48f,
+        )
+        // Same retinal arcminute cap requires SMALLER UV shift on a wider FOV screen
+        assertTrue("90° UV cap ($uv90) must be smaller than 46° UV cap ($uv46) to protect binocular fusion", uv90 < uv46)
+        assertTrue(uv46 in 0.004f..0.042f && uv90 in 0.004f..0.042f)
+        assertEquals("ZONA SEGURA (±1°)", XrGiantScreenMath.comfortZoneLabel(48f))
+        assertEquals("ULTRA CONFORT", XrGiantScreenMath.comfortZoneLabel(30f))
+        assertEquals("INTENSO (revisar fusión)", XrGiantScreenMath.comfortZoneLabel(72f))
+    }
 }

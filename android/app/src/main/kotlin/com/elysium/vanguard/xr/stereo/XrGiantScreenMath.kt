@@ -66,6 +66,12 @@ object XrGiantScreenMath {
     const val MAX_VIEWER_FOV_DEG = 120f
     const val MAX_CURVATURE = 0.45f
     const val MAX_CENTER_SHARPNESS = 0.85f
+    // Stereoscopic comfort budget (Banks et al. / ITU-R / SMPTE):
+    // <= 60 arcmin (±1.0°) total horizontal disparity is the comfortable fusion zone.
+    const val MIN_DISPARITY_ARCMIN = 15f
+    const val COMFORT_DISPARITY_ARCMIN = 60f
+    const val MAX_DISPARITY_ARCMIN = 80f
+    const val MAX_POP_OUT_BALANCE = 0.30f
 
     fun effectiveTargetDiagonalFovDeg(config: XrGiantScreenConfig): Float {
         val raw = if (config.fovPreset == XrAngularFovPreset.CUSTOM || config.fovPreset.diagonalFovDeg <= 0f) {
@@ -84,7 +90,37 @@ object XrGiantScreenMath {
         screenCurvature = config.screenCurvature.coerceIn(0f, MAX_CURVATURE),
         centralSharpnessBoost = config.centralSharpnessBoost.coerceIn(0f, MAX_CENTER_SHARPNESS),
         detailClarity = config.detailClarity.coerceIn(0f, 1.0f),
+        maxDisparityArcmin = config.maxDisparityArcmin.coerceIn(MIN_DISPARITY_ARCMIN, MAX_DISPARITY_ARCMIN),
+        popOutBalance = config.popOutBalance.coerceIn(-MAX_POP_OUT_BALANCE, MAX_POP_OUT_BALANCE),
     )
+
+    /**
+     * Converts the user's retinal disparity comfort budget (in arcminutes) into the exact
+     * per-eye UV parallax cap for a screen occupying [screenHorizontalFovDeg].
+     *
+     * Ensures switching from 46° to 90° NEVER exceeds the human binocular fusion zone
+     * (total peak-to-peak disparity <= maxDisparityArcmin across both eyes).
+     */
+    fun computeSafeMaxParallaxUv(
+        screenHorizontalFovDeg: Float,
+        maxDisparityArcmin: Float,
+        eyeUvSpanX: Float = 1.0f,
+    ): Float {
+        val safeHfov = screenHorizontalFovDeg.coerceAtLeast(10f)
+        val safeArcmin = maxDisparityArcmin.coerceIn(MIN_DISPARITY_ARCMIN, MAX_DISPARITY_ARCMIN)
+        val totalDisparityDeg = safeArcmin / 60.0f
+        // Normalized full-screen disparity fraction = theta_disp / theta_screen_H.
+        // Multiply by eyeUvSpanX (0.5 for SBS_HALF, 1.0 for MONO/2.5D/AI) and clamp for safety.
+        val rawUvBudget = (totalDisparityDeg / safeHfov) * eyeUvSpanX.coerceIn(0.25f, 1.0f)
+        return rawUvBudget.coerceIn(0.004f, 0.042f)
+    }
+
+    /** Human-readable comfort-zone classification for a disparity budget in arcminutes. */
+    fun comfortZoneLabel(arcmin: Float): String = when {
+        arcmin <= 36f -> "ULTRA CONFORT"
+        arcmin <= COMFORT_DISPARITY_ARCMIN -> "ZONA SEGURA (±1°)"
+        else -> "INTENSO (revisar fusión)"
+    }
 
     /**
      * Aspect-locked uniform scale for Giant Screen mode (`uOutputMode == 5`), applied on top

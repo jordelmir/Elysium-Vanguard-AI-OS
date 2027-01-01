@@ -155,6 +155,9 @@ data class XrGiantScreenConfig(
     val screenCurvature: Float = 0.0f,
     val centralSharpnessBoost: Float = 0.65f,
     val detailClarity: Float = 0.55f,
+    val dibrPrecision: Boolean = true,
+    val maxDisparityArcmin: Float = 48f,
+    val popOutBalance: Float = 0.0f,
     val dualEyeSbs: Boolean = true,
     val showOpticalGuide: Boolean = false,
 )

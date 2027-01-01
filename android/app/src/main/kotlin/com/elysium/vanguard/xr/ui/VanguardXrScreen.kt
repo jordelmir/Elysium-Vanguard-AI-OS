@@ -881,6 +881,41 @@ private fun XrCinemaTab(
                         format = { String.format(Locale.US, "%.0f%%", it * 100f) },
                         onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(detailClarity = v) } },
                     )
+                    // Cyberpunk-inspired Reversed-Z DIBR 3D controls
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Motor 3D DIBR (estilo Cyberpunk VR)", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("Profundidad Reversed-Z + 3 pasos + guardia anti-halos.", color = TextMuted, fontSize = 9.sp)
+                        }
+                        Switch(
+                            checked = gs.dibrPrecision,
+                            onCheckedChange = { checked -> viewModel.updateGiantScreenConfig { it.copy(dibrPrecision = checked) } },
+                        )
+                    }
+                    XrSliderRow(
+                        label = "Presupuesto 3D (${XrGiantScreenMath.comfortZoneLabel(gs.maxDisparityArcmin)})",
+                        value = gs.maxDisparityArcmin,
+                        range = XrGiantScreenMath.MIN_DISPARITY_ARCMIN..XrGiantScreenMath.MAX_DISPARITY_ARCMIN,
+                        format = { String.format(Locale.US, "%.0f' (±%.2f°)", it, it / 120f) },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(maxDisparityArcmin = v) } },
+                    )
+                    XrSliderRow(
+                        label = "Plano 3D (Ventana IMAX ← → Pop-Out)",
+                        value = gs.popOutBalance,
+                        range = -XrGiantScreenMath.MAX_POP_OUT_BALANCE..XrGiantScreenMath.MAX_POP_OUT_BALANCE,
+                        format = {
+                            when {
+                                it < -0.04f -> "Ventana ${String.format(Locale.US, "%.0f%%", -it * 100f)}"
+                                it > 0.04f -> "Pop-Out ${String.format(Locale.US, "%.0f%%", it * 100f)}"
+                                else -> "Cyberpunk Puro"
+                            }
+                        },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(popOutBalance = v) } },
+                    )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,

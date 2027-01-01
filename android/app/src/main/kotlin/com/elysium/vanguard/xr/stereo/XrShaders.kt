@@ -85,6 +85,9 @@ object XrShaders {
         uniform float uGiantCurvature;   // optional gentle cylindrical wrap (0 = flat geometric plane)
         uniform float uGiantCenterSharp; // fixed-center CAS boost (NOT eye tracking)
         uniform float uGiantClarity;     // local micro-contrast / detail recovery strength
+        uniform int uGiantDibr;          // 1 = Cyberpunk-style reversed-Z DIBR + disocclusion guard
+        uniform float uGiantMaxParallax; // angular-FOV-calibrated per-eye disparity cap (UV units)
+        uniform float uGiantPopOut;      // 0.0 = Cyberpunk pure inward pop (zero divergence), negative = IMAX deep window
         uniform int uGiantGuide;         // 1 = subtle alignment/fusion reticle
 
         varying vec2 vUv;
@@ -315,6 +318,74 @@ object XrShaders {
             return applyStereoAndSharpen(localUv, centered, dualEye, 0.0, 0.0, false);
         }
 
+        // ── Cinema 3D Ultra (CyPort/Cyberpunk-inspired Reversed-Z DIBR + Disocclusion Guard) ──
+        // Combines:
+        //   1. Single-texel depth lookup (never blurs silhouettes across unrelated depth planes)
+        //   2. Reversed-Z inward-only parallax (far=0 zero eye-strain divergence, near=pop-out!)
+        //   3. 3-step fixed-point backward DIBR warp (eliminates forward-warp cracks/holes)
+        //   4. Disocclusion guard (if lookup jumps onto closer foreground behind an edge, falls back to far depth)
+        //   5. Edge room fade (prevents smearing single border texels)
+        //   6. Exact single-pass 9-tap CAS + clarity on the FINAL converged UV (ZERO ghosting/blur!)
+        vec3 applyCyberpunkDibr3D(vec2 baseUv, vec2 p, float extraSharp, float clarity) {
+            bool hasDepth = (uStereoMode == 1 || (uStereoMode == 2 && uDepthAvailable == 1)) && abs(uEyeSign) > 0.01;
+            if (!hasDepth) {
+                // Native SBS/TB stereo or flat 2D: apply subtle convergence + pure zero-ghosting 9-tap CAS
+                vec2 uv = baseUv;
+                uv.x = clamp(uv.x + uEyeSign * uConvergenceNudge, uEyeUvMin.x, uEyeUvMax.x);
+                if (uChromaticAberration > 0.0001) {
+                    vec2 dir = p * uChromaticAberration * 0.010;
+                    float r = sampleUltraDetail(uv + dir, uSharpen + extraSharp, clarity).r;
+                    float g = sampleUltraDetail(uv, uSharpen + extraSharp, clarity).g;
+                    float b = sampleUltraDetail(uv - dir, uSharpen + extraSharp, clarity).b;
+                    return vec3(r, g, b);
+                }
+                return sampleUltraDetail(uv, uSharpen + extraSharp, clarity);
+            }
+
+            float cap = clamp(uGiantMaxParallax, 0.004, 0.032);
+            // Smooth contrast curve keeps foreground cleanly separated from mid/background
+            float pivot = clamp(uGiantPopOut, -0.35, 0.25);
+
+            // Single-texel raw depth (near=1, far=0) — exact CyPort technique for razor silhouettes
+            float d0 = shapeDepth(sampleRawDepth(baseUv));
+            float shift0 = clamp((d0 + pivot) * cap, -cap * 0.45, cap);
+            vec2 uv1 = clamp(baseUv + vec2(uEyeSign * shift0, 0.0), uEyeUvMin, uEyeUvMax);
+
+            // Fixed-point backward iteration #2
+            float d1 = shapeDepth(sampleRawDepth(uv1));
+            float shift1 = clamp((d1 + pivot) * cap, -cap * 0.45, cap);
+            vec2 uv2 = clamp(baseUv + vec2(uEyeSign * shift1, 0.0), uEyeUvMin, uEyeUvMax);
+
+            // Fixed-point backward iteration #3 (converges cleanly on curved faces & objects)
+            float d2 = shapeDepth(sampleRawDepth(uv2));
+            float shift2 = clamp((d2 + pivot) * cap, -cap * 0.45, cap);
+            vec2 finalUv = clamp(baseUv + vec2(uEyeSign * shift2, 0.0), uEyeUvMin, uEyeUvMax);
+
+            // Disocclusion guard: if backward warp jumps onto a closer foreground object behind
+            // a silhouette gap, fall back to the background sample so edges NEVER smear rubbery.
+            float dFinal = shapeDepth(sampleRawDepth(finalUv));
+            float stepBg = max(uTexelSize.x * 4.0, abs(shift2) * 0.65);
+            if (dFinal - d0 > 0.20) {
+                float dL = shapeDepth(sampleRawDepth(clamp(baseUv - vec2(stepBg, 0.0), uEyeUvMin, uEyeUvMax)));
+                float dR = shapeDepth(sampleRawDepth(clamp(baseUv + vec2(stepBg, 0.0), uEyeUvMin, uEyeUvMax)));
+                float dBg = min(dL, dR);
+                float shiftBg = clamp((dBg + pivot) * cap, -cap * 0.45, cap);
+                vec2 bgUv = clamp(baseUv + vec2(uEyeSign * shiftBg, 0.0), uEyeUvMin, uEyeUvMax);
+                finalUv = mix(finalUv, bgUv, smoothstep(0.20, 0.42, dFinal - d0));
+            }
+
+            // Smooth edge fade (exact CyPort safeguard: never stretches a border texel)
+            float signedShift = finalUv.x - baseUv.x;
+            float room = signedShift > 0.0 ? (uEyeUvMax.x - baseUv.x) : (baseUv.x - uEyeUvMin.x);
+            float fade = smoothstep(0.0, max(2.0 * abs(signedShift), uTexelSize.x * 2.0), room);
+            vec2 safeUv = clamp(baseUv + vec2(signedShift * fade, 0.0), uEyeUvMin, uEyeUvMax);
+
+            // Subtle foreground-weighted micro-contrast boosts unmistakable 3D pop on OLED
+            float fgWeight = smoothstep(0.42, 0.90, d2);
+            float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.48;
+            return sampleUltraDetail(safeUv, uSharpen + extraSharp + popBoost, clarity);
+        }
+
         // ── Real-Time 4-Edge Screen Ambilight Sampler for Procedural IMAX 300" Hall ──
         vec3 sampleEdgeColor(vec2 normEdge) {
             vec2 localUv = mix(uEyeUvMin, uEyeUvMax, clamp(normEdge, 0.0, 1.0));
@@ -509,7 +580,9 @@ object XrShaders {
                 float extraSharp = clamp(uGiantCenterSharp, 0.0, 0.85) * mix(0.55, 1.0, sweetSpot);
                 float clarity = clamp(uGiantClarity, 0.0, 1.0);
 
-                vec3 col = applyStereoAndSharpen(localUv, p, true, extraSharp, clarity, true);
+                vec3 col = (uGiantDibr == 1)
+                    ? applyCyberpunkDibr3D(localUv, p, extraSharp, clarity)
+                    : applyStereoAndSharpen(localUv, p, true, extraSharp, clarity, true);
 
                 // Minimal outer-edge anti-aliasing + very subtle vignette to keep full brightness
                 float edgeDist = min(1.0 - abs(screenCoord.x), 1.0 - abs(screenCoord.y));

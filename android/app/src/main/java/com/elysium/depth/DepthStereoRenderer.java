@@ -34,8 +34,19 @@ public final class DepthStereoRenderer {
     private static final int H = 256;
     private static final int PIXELS = W * H;
     private static final long UPDATE_PERIOD_MS = 200L;
-    private static final float TEMPORAL_BLEND_OLD = 0.75f;
+    private static final float TEMPORAL_BLEND_OLD_STATIC = 0.78f;
+    private static final float TEMPORAL_BLEND_OLD_MOTION = 0.22f;
+    private static final float[] LUMA_RANGE_LUT = new float[256];
     private static final String MODEL_ASSET = "elysium_depth/zipdepth_256_int8dr.tflite";
+
+    static {
+        // Joint bilateral range weight lookup table (sigma = 22 luma levels).
+        // Smooths flat surfaces while locking depth boundaries to real color edges.
+        final float twoSigmaSq = 2.0f * 22.0f * 22.0f;
+        for (int i = 0; i < 256; i++) {
+            LUMA_RANGE_LUT[i] = (float) Math.exp(-(i * i) / twoSigmaSq);
+        }
+    }
 
     private final Context context;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
@@ -70,6 +81,7 @@ public final class DepthStereoRenderer {
     private volatile Interpreter interpreter;
     private volatile MappedByteBuffer model;
     private byte[] previousLuma;
+    private int[] previousFullLuma;
     private float[] previousDepthSmoothed;
     private float stableLow;
     private float stableMedian;
@@ -205,15 +217,22 @@ public final class DepthStereoRenderer {
         long startNs = SystemClock.elapsedRealtime();
         try {
             Interpreter target = getInterpreter();
+            // Build top-down guiding luminance buffer aligned pixel-for-pixel with `norm`.
+            int[] guideLuma = new int[PIXELS];
             ByteBuffer input = ByteBuffer.allocateDirect(PIXELS * 3 * 4).order(ByteOrder.nativeOrder());
             ByteBuffer output = ByteBuffer.allocateDirect(PIXELS * 4).order(ByteOrder.nativeOrder());
             for (int y = 0; y < H; y++) {
                 int sourceY = H - 1 - y;
+                int rowOut = y * W;
                 for (int x = 0; x < W; x++) {
                     int offset = (sourceY * W + x) * 4;
-                    input.putFloat((rgba[offset] & 0xff) / 255.0f);
-                    input.putFloat((rgba[offset + 1] & 0xff) / 255.0f);
-                    input.putFloat((rgba[offset + 2] & 0xff) / 255.0f);
+                    int r = rgba[offset] & 0xff;
+                    int g = rgba[offset + 1] & 0xff;
+                    int b = rgba[offset + 2] & 0xff;
+                    guideLuma[rowOut + x] = (77 * r + 150 * g + 29 * b) >> 8;
+                    input.putFloat(r / 255.0f);
+                    input.putFloat(g / 255.0f);
+                    input.putFloat(b / 255.0f);
                 }
             }
             input.position(0);
@@ -277,35 +296,75 @@ public final class DepthStereoRenderer {
                 norm[i] = 0.5f + (float)Math.copySign(Math.pow(Math.abs(centered), 0.92), centered);
             }
 
-            // 2) Lightweight separable box blur (radius 1) to suppress per-pixel shimmer/flicker.
-            float[] blurred = new float[PIXELS];
+            // 2) Edge-preserving Joint Bilateral Filter (3x3, guided by high-contrast luma).
+            //    Eliminates depth flicker inside flat surfaces WITHOUT bleeding across silhouettes.
+            float[] refined = new float[PIXELS];
             for (int y = 0; y < H; y++) {
-                int y0 = Math.max(0, y - 1) * W;
-                int y1 = y * W;
-                int y2 = Math.min(H - 1, y + 1) * W;
+                int yUp = Math.max(0, y - 1) * W;
+                int yMid = y * W;
+                int yDn = Math.min(H - 1, y + 1) * W;
                 for (int x = 0; x < W; x++) {
-                    int x0 = Math.max(0, x - 1);
-                    int x2 = Math.min(W - 1, x + 1);
-                    float sum = norm[y0 + x0] + norm[y0 + x] + norm[y0 + x2]
-                            + norm[y1 + x0] + norm[y1 + x] * 2f + norm[y1 + x2]
-                            + norm[y2 + x0] + norm[y2 + x] + norm[y2 + x2];
-                    blurred[y1 + x] = sum * 0.1f;
+                    int xL = Math.max(0, x - 1);
+                    int xR = Math.min(W - 1, x + 1);
+                    int centerIdx = yMid + x;
+                    int lC = guideLuma[centerIdx];
+
+                    float wSum = 1.0f;
+                    float dSum = norm[centerIdx];
+
+                    int iN = yUp + x;
+                    float w = 0.78f * LUMA_RANGE_LUT[Math.abs(guideLuma[iN] - lC)];
+                    dSum += norm[iN] * w; wSum += w;
+
+                    int iS = yDn + x;
+                    w = 0.78f * LUMA_RANGE_LUT[Math.abs(guideLuma[iS] - lC)];
+                    dSum += norm[iS] * w; wSum += w;
+
+                    int iW = yMid + xL;
+                    w = 0.78f * LUMA_RANGE_LUT[Math.abs(guideLuma[iW] - lC)];
+                    dSum += norm[iW] * w; wSum += w;
+
+                    int iE = yMid + xR;
+                    w = 0.78f * LUMA_RANGE_LUT[Math.abs(guideLuma[iE] - lC)];
+                    dSum += norm[iE] * w; wSum += w;
+
+                    int iNW = yUp + xL;
+                    w = 0.55f * LUMA_RANGE_LUT[Math.abs(guideLuma[iNW] - lC)];
+                    dSum += norm[iNW] * w; wSum += w;
+
+                    int iNE = yUp + xR;
+                    w = 0.55f * LUMA_RANGE_LUT[Math.abs(guideLuma[iNE] - lC)];
+                    dSum += norm[iNE] * w; wSum += w;
+
+                    int iSW = yDn + xL;
+                    w = 0.55f * LUMA_RANGE_LUT[Math.abs(guideLuma[iSW] - lC)];
+                    dSum += norm[iSW] * w; wSum += w;
+
+                    int iSE = yDn + xR;
+                    w = 0.55f * LUMA_RANGE_LUT[Math.abs(guideLuma[iSE] - lC)];
+                    dSum += norm[iSE] * w; wSum += w;
+
+                    refined[centerIdx] = dSum / wSum;
                 }
             }
 
-            // 3) Temporal EMA stabilization (old=0.75, new=0.25) matching proven YouTube VR stability.
-            //    Resets cleanly on real scene cuts so depth never drags across shots.
+            // 3) Motion-adaptive temporal EMA stabilization:
+            //    Static pixels lock tightly (keep=0.78 -> zero flicker); moving silhouettes snap
+            //    instantly (keep=0.22 -> zero lagging 3D ghost trail). Resets cleanly on scene cuts.
             float[] prev = previousDepthSmoothed;
-            if (prev == null || sceneCut) {
-                prev = blurred;
+            int[] prevLuma = previousFullLuma;
+            if (prev == null || prevLuma == null || sceneCut) {
+                prev = refined;
             } else {
-                float keep = TEMPORAL_BLEND_OLD;
-                float fresh = 1.0f - keep;
                 for (int i = 0; i < PIXELS; i++) {
-                    prev[i] = prev[i] * keep + blurred[i] * fresh;
+                    int diff = Math.abs(guideLuma[i] - prevLuma[i]);
+                    float motion = Math.max(0f, Math.min(1f, (diff - 6f) / 26f));
+                    float keep = TEMPORAL_BLEND_OLD_STATIC + motion * (TEMPORAL_BLEND_OLD_MOTION - TEMPORAL_BLEND_OLD_STATIC);
+                    prev[i] = prev[i] * keep + refined[i] * (1.0f - keep);
                 }
             }
             previousDepthSmoothed = prev;
+            previousFullLuma = guideLuma;
 
             byte[] map = new byte[PIXELS];
             for (int i = 0; i < PIXELS; i++) {

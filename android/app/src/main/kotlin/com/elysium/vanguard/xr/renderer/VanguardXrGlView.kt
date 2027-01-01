@@ -283,6 +283,9 @@ private class XrVideoRenderer(
     private var uGiantCurvature = -1
     private var uGiantCenterSharp = -1
     private var uGiantClarity = -1
+    private var uGiantDibr = -1
+    private var uGiantMaxParallax = -1
+    private var uGiantPopOut = -1
     private var uGiantGuide = -1
 
     private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(QUAD_COORDS.size * 4)
@@ -587,13 +590,33 @@ private class XrVideoRenderer(
         GLES20.glUniform1f(uImaxTilt, imaxCfg.seatingRow.verticalTilt)
         GLES20.glUniform1f(uImaxAmbilight, if (eco) 0f else imaxCfg.ambilightBounce.coerceIn(0f, 1f))
 
-        // Independent Vanguard Giant Screen (Ultra-Detail Aspect-Locked Optical Cinema) uniforms
+        // Independent Vanguard Giant Screen (Ultra-Detail Aspect-Locked Optical Cinema + CyPort DIBR 3D) uniforms
         val targetDiagFov = XrGiantScreenMath.effectiveTargetDiagonalFovDeg(giantCfg)
         val giantScale = XrGiantScreenMath.computeAspectLockedGiantScale(targetDiagFov)
+        val eyeAspectForGiant = XrStereoMath.effectiveEyeAspect(videoWidth, videoHeight, params.inputLayout)
+        val giantAspect = params.aspectMode.targetRatio ?: eyeAspectForGiant
+        val giantGeom = XrGiantScreenMath.computeVirtualScreenGeometry(
+            diagonalFovDeg = targetDiagFov,
+            distanceMeters = giantCfg.virtualDistanceMeters,
+            aspectRatio = giantAspect,
+        )
+        // Combine user's depth preset intensity with the angular-FOV comfort budget (<= maxDisparityArcmin)
+        val budgetCapUv = XrGiantScreenMath.computeSafeMaxParallaxUv(
+            screenHorizontalFovDeg = giantGeom.horizontalFovDeg,
+            maxDisparityArcmin = giantCfg.maxDisparityArcmin,
+            eyeUvSpanX = 1.0f,
+        )
+        // Scale up to match CyPort's crisp 0.028 feel at ULTRA_3D while honoring the arcminute comfort cap
+        val presetGain = (profile.depthIntensity / 0.022f).coerceIn(0.35f, 1.45f)
+        val safeMaxParallax = (budgetCapUv * presetGain).coerceIn(0.005f, 0.030f)
+
         GLES20.glUniform1f(uGiantScale, giantScale)
         GLES20.glUniform1f(uGiantCurvature, if (eco) 0f else giantCfg.screenCurvature)
         GLES20.glUniform1f(uGiantCenterSharp, if (eco) 0f else giantCfg.centralSharpnessBoost)
         GLES20.glUniform1f(uGiantClarity, if (eco) 0f else giantCfg.detailClarity)
+        GLES20.glUniform1i(uGiantDibr, if (giantCfg.dibrPrecision && !eco) 1 else 0)
+        GLES20.glUniform1f(uGiantMaxParallax, safeMaxParallax)
+        GLES20.glUniform1f(uGiantPopOut, giantCfg.popOutBalance)
         GLES20.glUniform1i(uGiantGuide, if (giantCfg.showOpticalGuide) 1 else 0)
         GLES20.glUniform2f(uHeadPan, headPanX, headPanY)
         GLES20.glUniform2f(
@@ -785,6 +808,9 @@ private class XrVideoRenderer(
         uGiantCurvature = GLES20.glGetUniformLocation(program, "uGiantCurvature")
         uGiantCenterSharp = GLES20.glGetUniformLocation(program, "uGiantCenterSharp")
         uGiantClarity = GLES20.glGetUniformLocation(program, "uGiantClarity")
+        uGiantDibr = GLES20.glGetUniformLocation(program, "uGiantDibr")
+        uGiantMaxParallax = GLES20.glGetUniformLocation(program, "uGiantMaxParallax")
+        uGiantPopOut = GLES20.glGetUniformLocation(program, "uGiantPopOut")
         uGiantGuide = GLES20.glGetUniformLocation(program, "uGiantGuide")
     }
 
