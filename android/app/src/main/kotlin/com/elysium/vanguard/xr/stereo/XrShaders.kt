@@ -283,20 +283,30 @@ object XrShaders {
             }
             if ((uStereoMode == 1 || (uStereoMode == 2 && uDepthAvailable == 1)) && abs(uEyeSign) > 0.01) {
                 float depth = sampleEnhancedDepth(uv);
-                // Detect steep depth discontinuities to damp ghosting/tearing around shoulders/hair
-                float stepD = uTexelSize.x * 5.0;
-                float dGrad = abs(sampleRawDepth(uv + vec2(stepD, 0.0)) - sampleRawDepth(uv - vec2(stepD, 0.0)));
-                float edgeCalm = mix(1.0, 0.52, smoothstep(0.10, 0.40, dGrad));
+                // Live per-pixel motion-lock (AI ZipDepth): relaxes warp smoothly ONLY on pixels
+                // that moved since the last depth frame — stops continuous jelly wobble in YT VR & IMAX!
+                float motionLock = 1.0;
+                if (uStereoMode == 2 && uDepthAvailable == 1) {
+                    float liveLuma = luma(sampleBounded(uv));
+                    vec2 normDg = clamp((uv - uEyeUvMin) / max(uEyeUvMax - uEyeUvMin, vec2(0.001)), 0.0, 1.0);
+                    float refLuma = texture2D(uDepthTex, vec2(normDg.x, 1.0 - normDg.y)).a;
+                    float lumaDrift = abs(liveLuma - refLuma);
+                    motionLock = mix(0.20, 1.0, 1.0 - smoothstep(0.07, 0.24, lumaDrift));
+                }
+                // Detect steep depth discontinuities to damp ghosting/tearing around shoulders/hair/walls
+                vec2 stepD = vec2(max(uTexelSize.x * 6.0, 0.008), 0.0);
+                float dGrad = abs(sampleRawDepth(uv + stepD) - sampleRawDepth(uv - stepD));
+                float edgeCalm = mix(1.0, 0.50, smoothstep(0.10, 0.36, dGrad));
 
                 float maxParallax = clamp(uDepthIntensity, 0.0, 0.036);
-                float baseShift = (depth - 0.5) * maxParallax * edgeCalm;
-                float extraSep = (depth - 0.5) * clamp(uStereoSeparation, 0.0, 0.025) * 0.35;
+                float baseShift = (depth - 0.5) * maxParallax * edgeCalm * motionLock;
+                float extraSep = (depth - 0.5) * clamp(uStereoSeparation, 0.0, 0.025) * 0.35 * motionLock;
                 float shift = uEyeSign * (baseShift + extraSep);
                 uv = clamp(uv + vec2(shift, 0.0), uEyeUvMin, uEyeUvMax);
 
                 // Subtle foreground-weighted micro-contrast boosts unmistakable 3D pop on OLED
-                float fgWeight = smoothstep(0.45, 0.92, depth);
-                float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.55;
+                float fgWeight = smoothstep(0.45, 0.92, depth) * motionLock;
+                float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.45;
                 return useUltraCas
                     ? sampleUltraDetail(uv, uSharpen + extraCenterSharp + popBoost, extraClarity)
                     : sampleWithSharpen(uv, extraCenterSharp + popBoost);
