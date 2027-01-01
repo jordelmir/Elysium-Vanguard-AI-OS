@@ -606,9 +606,10 @@ private class XrVideoRenderer(
             maxDisparityArcmin = giantCfg.maxDisparityArcmin,
             eyeUvSpanX = 1.0f,
         )
-        // Scale up to match CyPort's crisp 0.028 feel at ULTRA_3D while honoring the arcminute comfort cap
-        val presetGain = (profile.depthIntensity / 0.022f).coerceIn(0.35f, 1.45f)
-        val safeMaxParallax = (budgetCapUv * presetGain).coerceIn(0.005f, 0.030f)
+        // Scale to balanced zero-mean screen-plane half-disparity (<= 0.018 => ±18px per eye on 1080p)
+        // so foreground pops OUT and background recedes DEEP without painful constant offset.
+        val presetGain = (profile.depthIntensity / 0.022f).coerceIn(0.45f, 1.35f)
+        val safeMaxParallax = (budgetCapUv * 0.52f * presetGain).coerceIn(0.005f, 0.018f)
 
         GLES20.glUniform1f(uGiantScale, giantScale)
         GLES20.glUniform1f(uGiantCurvature, if (eco) 0f else giantCfg.screenCurvature)
