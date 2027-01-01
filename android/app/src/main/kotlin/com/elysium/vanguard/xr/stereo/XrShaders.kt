@@ -283,15 +283,15 @@ object XrShaders {
             }
             if ((uStereoMode == 1 || (uStereoMode == 2 && uDepthAvailable == 1)) && abs(uEyeSign) > 0.01) {
                 float depth = sampleEnhancedDepth(uv);
-                // Live per-pixel motion-lock (AI ZipDepth): relaxes warp smoothly ONLY on pixels
-                // that moved since the last depth frame — stops continuous jelly wobble in YT VR & IMAX!
+                // Gentle anti-cut cushion (AI ZipDepth): NEVER pumps during normal 24fps motion;
+                // only softens extreme sudden cuts (lumaDrift > 0.18) before the next depth frame lands.
                 float motionLock = 1.0;
                 if (uStereoMode == 2 && uDepthAvailable == 1) {
                     float liveLuma = luma(sampleBounded(uv));
                     vec2 normDg = clamp((uv - uEyeUvMin) / max(uEyeUvMax - uEyeUvMin, vec2(0.001)), 0.0, 1.0);
                     float refLuma = texture2D(uDepthTex, vec2(normDg.x, 1.0 - normDg.y)).a;
                     float lumaDrift = abs(liveLuma - refLuma);
-                    motionLock = mix(0.20, 1.0, 1.0 - smoothstep(0.07, 0.24, lumaDrift));
+                    motionLock = mix(0.76, 1.0, 1.0 - smoothstep(0.18, 0.45, lumaDrift));
                 }
                 // Detect steep depth discontinuities to damp ghosting/tearing around shoulders/hair/walls
                 vec2 stepD = vec2(max(uTexelSize.x * 6.0, 0.008), 0.0);
@@ -374,7 +374,8 @@ object XrShaders {
             float halfCap = clamp(uGiantMaxParallax, 0.004, 0.015);
             float planeShift = clamp(uGiantPopOut, -0.24, 0.20);
 
-            // Live per-pixel motion-lock confidence (AI ZipDepth only; 2.5D GPU is same-frame)
+            // Gentle anti-cut cushion (AI ZipDepth): stays rock-solid at 1.0 during normal motion
+            // so there is ZERO 14Hz pumping/tremor between 24fps video frames and ~15Hz depth updates.
             float motionLock = 1.0;
             float dRawC = 0.5;
             if (uStereoMode == 2 && uDepthAvailable == 1) {
@@ -382,7 +383,7 @@ object XrShaders {
                 vec2 dg = sampleDepthAndGuide(baseUv);
                 dRawC = dg.x;
                 float lumaDrift = abs(liveLuma - dg.y);
-                motionLock = mix(0.20, 1.0, 1.0 - smoothstep(0.07, 0.24, lumaDrift));
+                motionLock = mix(0.76, 1.0, 1.0 - smoothstep(0.18, 0.45, lumaDrift));
             } else {
                 dRawC = sampleRawDepth(baseUv);
             }

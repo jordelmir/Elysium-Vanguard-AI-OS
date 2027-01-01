@@ -166,15 +166,13 @@ class VanguardXrGlView(
         val dPitch = normalizeAngle(pitch - baselinePitch)
         val targetX = (dYaw * 0.45f).coerceIn(-0.42f, 0.42f)
         val targetY = (dPitch * 0.35f).coerceIn(-0.28f, 0.28f)
-        // Low-pass filter + deadzone eliminates hand/head micro-tremor in 3DoF mode.
-        val alpha = 0.10f
-        val nextX = smoothedPanX + (targetX - smoothedPanX) * alpha
-        val nextY = smoothedPanY + (targetY - smoothedPanY) * alpha
-        if (kotlin.math.abs(nextX - smoothedPanX) > 0.0012f || kotlin.math.abs(nextY - smoothedPanY) > 0.0012f) {
-            smoothedPanX = nextX
-            smoothedPanY = nextY
-            renderer.setHeadPan(smoothedPanX, smoothedPanY)
-        }
+        // Adaptive One-Euro-style low-pass + deadzone kills resting head/hand micro-tremor completely.
+        val err = maxOf(kotlin.math.abs(targetX - smoothedPanX), kotlin.math.abs(targetY - smoothedPanY))
+        if (err < 0.0045f) return
+        val alpha = (0.045f + ((err - 0.0045f) / 0.10f).coerceIn(0f, 1f) * 0.095f)
+        smoothedPanX += (targetX - smoothedPanX) * alpha
+        smoothedPanY += (targetY - smoothedPanY) * alpha
+        renderer.setHeadPan(smoothedPanX, smoothedPanY)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit

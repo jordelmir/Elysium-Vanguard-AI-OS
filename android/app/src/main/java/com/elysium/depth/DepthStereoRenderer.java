@@ -33,11 +33,12 @@ public final class DepthStereoRenderer {
     private static final int W = 256;
     private static final int H = 256;
     private static final int PIXELS = W * H;
-    // Balanced continuous pipelining (65 ms ≈ 15 Hz, 3x faster than old 200 ms) without
-    // stalling the 120 FPS GL thread with excess glReadPixels calls.
+    // Balanced continuous pipelining (65 ms ≈ 15 Hz) with heavy anti-tremor temporal damping
+    // so depth never boils or oscillates between 24 FPS video frames.
     private static final long UPDATE_PERIOD_MS = 65L;
-    private static final float TEMPORAL_BLEND_OLD_STATIC = 0.84f;
-    private static final float TEMPORAL_BLEND_OLD_MOTION = 0.16f;
+    private static final float TEMPORAL_BLEND_OLD_STATIC = 0.90f;
+    private static final float TEMPORAL_BLEND_OLD_MOTION = 0.48f;
+    private static final float DEPTH_DEADZONE = 0.018f;
     private static final float[] LUMA_RANGE_LUT = new float[256];
     private static final String MODEL_ASSET = "elysium_depth/zipdepth_256_int8dr.tflite";
 
@@ -340,7 +341,13 @@ public final class DepthStereoRenderer {
             } else {
                 for (int i = 0; i < PIXELS; i++) {
                     int diff = Math.abs(guideLuma[i] - prevLuma[i]);
-                    float motion = Math.max(0f, Math.min(1f, (diff - 8f) / 24f));
+                    float dDelta = Math.abs(refinedBuf[i] - prev[i]);
+                    // Hard deadzone suppresses H.264/anime compression noise boiling (zero micro-tremor).
+                    if (diff < 18 && dDelta < DEPTH_DEADZONE) {
+                        prevLuma[i] = guideLuma[i];
+                        continue;
+                    }
+                    float motion = Math.max(0f, Math.min(1f, (diff - 18f) / 40f));
                     float keep = TEMPORAL_BLEND_OLD_STATIC + motion * (TEMPORAL_BLEND_OLD_MOTION - TEMPORAL_BLEND_OLD_STATIC);
                     prev[i] = prev[i] * keep + refinedBuf[i] * (1.0f - keep);
                     prevLuma[i] = guideLuma[i];
