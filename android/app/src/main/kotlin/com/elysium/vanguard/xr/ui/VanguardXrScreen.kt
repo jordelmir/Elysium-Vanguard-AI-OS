@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.elysium.vanguard.xr.core.XrAngularFovPreset
 import com.elysium.vanguard.xr.core.XrCinemaAspectMode
 import com.elysium.vanguard.xr.core.XrCinemaEnvironment
 import com.elysium.vanguard.xr.core.XrCinemaScreenSize
@@ -52,6 +53,7 @@ import com.elysium.vanguard.xr.core.XrOpticalProfile
 import com.elysium.vanguard.xr.core.XrOutputMode
 import com.elysium.vanguard.xr.core.XrPerformanceProfile
 import com.elysium.vanguard.xr.core.XrTab
+import com.elysium.vanguard.xr.stereo.XrGiantScreenMath
 import com.elysium.vanguard.xr.stereo.XrStereoMath
 import java.util.Locale
 
@@ -495,6 +497,7 @@ private fun XrOverviewTab(
         item {
             XrSectionCard(title = "MATRIZ HONESTA DEL MOTOR") {
                 XrStatusLine("Cine local 120\"/200\"/300\" + YT VR Óptico", "IMPLEMENTADO", NeonEmerald)
+                XrStatusLine("Vanguard Giant Screen (46°–90° + PPD)", "IMPLEMENTADO", NeonEmerald)
                 XrStatusLine("IA monocular ZipDepth (LiteRT 1.4.2, MIT)", "IMPLEMENTADO", NeonEmerald)
                 XrStatusLine("Calibración óptica Shinecon (k1/k2/CA/IPD)", "IMPLEMENTADO", NeonEmerald)
                 XrStatusLine("Lanzador de 14 APKs VR/3D/SBS vía PackageManager", "IMPLEMENTADO", NeonEmerald)
@@ -728,6 +731,176 @@ private fun XrCinemaTab(
                             fontWeight = FontWeight.Black,
                             fontSize = 12.sp,
                         )
+                    }
+                }
+            }
+
+            // ── CONFIGURACIÓN 3 (INDEPENDIENTE): VANGUARD GIANT SCREEN (MOTOR ÓPTICO ANGULAR) ──
+            item {
+                val gs = state.giantScreenConfig
+                val srcAspect = state.aspectMode.targetRatio ?: XrStereoMath.effectiveEyeAspect(
+                    media.widthPx,
+                    media.heightPx,
+                    state.inputLayout,
+                )
+                val targetDiagFov = XrGiantScreenMath.effectiveTargetDiagonalFovDeg(gs)
+                val geom = XrGiantScreenMath.computeVirtualScreenGeometry(
+                    diagonalFovDeg = targetDiagFov,
+                    distanceMeters = gs.virtualDistanceMeters,
+                    aspectRatio = srcAspect,
+                )
+                val dispW = state.telemetry.displayWidthPx.takeIf { it > 0 } ?: state.capabilities?.maxDisplayWidthPx ?: 2376
+                val dispH = state.telemetry.displayHeightPx.takeIf { it > 0 } ?: state.capabilities?.maxDisplayHeightPx ?: 968
+                val ppd = XrGiantScreenMath.computePerEyePpd(
+                    displayWidthPx = dispW,
+                    displayHeightPx = dispH,
+                    sourceVideoWidthPx = media.widthPx,
+                    sourceVideoHeightPx = media.heightPx,
+                    inputLayout = state.inputLayout,
+                    geometry = geom,
+                    viewerFovHorizontalDeg = gs.viewerFovHorizontalDeg,
+                    viewerFovVerticalDeg = gs.viewerFovVerticalDeg,
+                )
+                XrSectionCard(title = "3 · VANGUARD GIANT SCREEN (MOTOR ÓPTICO ANGULAR)") {
+                    Text(
+                        "Reproduce la geometría angular exacta de pantallas virtuales (ej. 46° = 201\" a 6 m como RayNeo Air 3s Pro) usando tu pantalla + lentes SHINECON, separando tamaño angular de profundidad 3D.",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                    Text("Ángulo visual diagonal objetivo", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        XrAngularFovPreset.entries.forEach { preset ->
+                            XrChoiceChip(
+                                label = preset.displayName,
+                                selected = gs.fovPreset == preset,
+                                accent = NeonAmber,
+                                onClick = { viewModel.updateGiantScreenConfig { it.copy(fovPreset = preset) } },
+                            )
+                        }
+                    }
+                    Text(gs.fovPreset.honestNote, color = NeonAmber, fontSize = 10.sp)
+                    if (gs.fovPreset == XrAngularFovPreset.CUSTOM) {
+                        XrSliderRow(
+                            label = "Ángulo diagonal personalizado",
+                            value = gs.customDiagonalFovDeg,
+                            range = XrGiantScreenMath.MIN_DIAG_FOV_DEG..XrGiantScreenMath.MAX_DIAG_FOV_DEG,
+                            format = { String.format(Locale.US, "%.1f°", it) },
+                            onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(customDiagonalFovDeg = v) } },
+                        )
+                    }
+                    Text("Distancia virtual", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(6f, 10f, 15f, 20f).forEach { dist ->
+                            XrChoiceChip(
+                                label = "${dist.toInt()} m",
+                                selected = kotlin.math.abs(gs.virtualDistanceMeters - dist) < 0.5f,
+                                accent = NeonCyan,
+                                onClick = { viewModel.updateGiantScreenConfig { it.copy(virtualDistanceMeters = dist) } },
+                            )
+                        }
+                    }
+                    XrSliderRow(
+                        label = "Distancia virtual fina",
+                        value = gs.virtualDistanceMeters,
+                        range = XrGiantScreenMath.MIN_DISTANCE_M..XrGiantScreenMath.MAX_DISTANCE_M,
+                        format = { String.format(Locale.US, "%.1f m", it) },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(virtualDistanceMeters = v) } },
+                    )
+                    // Honest geometry & RayNeo Air 3s Pro comparison panel
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF07111F),
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text("BENCHMARK HONESTO VS RAYNEO AIR 3S PRO", color = NeonCyan, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                            XrKvRow(
+                                "Pantalla calculada",
+                                String.format(Locale.US, "%.0f\" (%.2f × %.2f m) @ %.1f m", geom.diagonalInches, geom.widthMeters, geom.heightMeters, geom.distanceMeters),
+                            )
+                            XrKvRow(
+                                "Ángulos (D / H / V)",
+                                String.format(Locale.US, "%.1f° / %.1f° / %.1f°", geom.diagonalFovDeg, geom.horizontalFovDeg, geom.verticalFovDeg),
+                            )
+                            XrKvRow(
+                                "RayNeo Air 3s Pro (ref.)",
+                                "201\" @ 6 m · 46.1° · 1920×1080/ojo · 49 PPD",
+                            )
+                            XrKvRow(
+                                "Tu panel por ojo (est.)",
+                                "${ppd.panelEyeWidthPx}×${ppd.panelEyeHeightPx} px · ~${String.format(Locale.US, "%.1f", ppd.effectivePanelHorizontalPpd)} PPD panel",
+                            )
+                            XrKvRow(
+                                "Video efectivo / ojo",
+                                "${ppd.sourceEyeWidthPx}×${ppd.sourceEyeHeightPx} px · ~${String.format(Locale.US, "%.1f", ppd.effectiveVideoHorizontalPpd)} PPD",
+                            )
+                            Text(
+                                "Estimación geométrica según el FOV del visor ingresado (${gs.viewerFovHorizontalDeg.toInt()}°H × ${gs.viewerFovVerticalDeg.toInt()}°V). No sustituye medición óptica física ni iguala micro-OLED.",
+                                color = TextMuted,
+                                fontSize = 9.sp,
+                                lineHeight = 13.sp,
+                            )
+                        }
+                    }
+                    XrSliderRow(
+                        label = "FOV horizontal estimado del visor",
+                        value = gs.viewerFovHorizontalDeg,
+                        range = XrGiantScreenMath.MIN_VIEWER_FOV_DEG..XrGiantScreenMath.MAX_VIEWER_FOV_DEG,
+                        format = { String.format(Locale.US, "%.0f°", it) },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(viewerFovHorizontalDeg = v) } },
+                    )
+                    XrSliderRow(
+                        label = "Curvatura de pantalla (0 = plana)",
+                        value = gs.screenCurvature,
+                        range = 0f..XrGiantScreenMath.MAX_CURVATURE,
+                        format = { String.format(Locale.US, "%.0f%%", it / XrGiantScreenMath.MAX_CURVATURE * 100f) },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(screenCurvature = v) } },
+                    )
+                    XrSliderRow(
+                        label = "Nitidez central fija (sin eye-tracking)",
+                        value = gs.centralSharpnessBoost,
+                        range = 0f..XrGiantScreenMath.MAX_CENTER_SHARPNESS,
+                        format = { String.format(Locale.US, "%.0f%%", it / XrGiantScreenMath.MAX_CENTER_SHARPNESS * 100f) },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(centralSharpnessBoost = v) } },
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Guía óptica de fusión y bordes", color = TextPrimary, fontSize = 12.sp)
+                        Switch(
+                            checked = gs.showOpticalGuide,
+                            onCheckedChange = { checked -> viewModel.updateGiantScreenConfig { it.copy(showOpticalGuide = checked) } },
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { viewModel.openGiantScreenPlayer() },
+                            colors = ButtonDefaults.buttonColors(containerColor = NeonAmber, contentColor = Color.Black),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("ABRIR GIANT SCREEN", fontWeight = FontWeight.Black, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.resetGiantScreenConfig() },
+                            border = BorderStroke(1.dp, CardBorder),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("46° REF", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -1127,6 +1300,13 @@ private fun XrOpticsAndPerfTab(
                 }
                 XrSliderRow("Distorsión lente k1", p.lensDistortionK1, -XrStereoMath.MAX_SAFE_DISTORTION_K..XrStereoMath.MAX_SAFE_DISTORTION_K, { String.format(Locale.US, "%.3f", it) }) { v ->
                     viewModel.updateOpticalProfile { it.copy(lensDistortionK1 = v) }
+                }
+                Text("Visor actual: ${p.viewerModelLabel}", color = NeonAmber, fontSize = 10.sp)
+                XrSliderRow("Distancia pantalla→lente (mm)", p.screenToLensMm, 30f..65f, { String.format(Locale.US, "%.1f mm", it) }) { v ->
+                    viewModel.updateOpticalProfile { it.copy(screenToLensMm = v) }
+                }
+                XrSliderRow("Separación entre lentes (mm)", p.interLensMm, 52f..76f, { String.format(Locale.US, "%.1f mm", it) }) { v ->
+                    viewModel.updateOpticalProfile { it.copy(interLensMm = v) }
                 }
                 XrSliderRow("Distorsión lente k2", p.lensDistortionK2, -XrStereoMath.MAX_SAFE_DISTORTION_K..XrStereoMath.MAX_SAFE_DISTORTION_K, { String.format(Locale.US, "%.3f", it) }) { v ->
                     viewModel.updateOpticalProfile { it.copy(lensDistortionK2 = v) }

@@ -41,6 +41,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.elysium.vanguard.xr.core.XrAngularFovPreset
 import com.elysium.vanguard.xr.core.XrCinemaAspectMode
 import com.elysium.vanguard.xr.core.XrCinemaScreenSize
 import com.elysium.vanguard.xr.core.XrDepthPreset
@@ -49,6 +50,7 @@ import com.elysium.vanguard.xr.core.XrImaxTheme
 import com.elysium.vanguard.xr.core.XrInputStereoLayout
 import com.elysium.vanguard.xr.core.XrOutputMode
 import com.elysium.vanguard.xr.renderer.VanguardXrGlView
+import com.elysium.vanguard.xr.stereo.XrGiantScreenMath
 import com.elysium.vanguard.xr.stereo.XrStereoMath
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -250,13 +252,40 @@ fun VanguardXrPlayerOverlay(
                         val trackingTag = if (state.headTracking3Dof) " · 3DoF" else ""
                         val aiTag = if (state.playback.aiDepthActive) " · ZipDepth ${state.playback.aiDepthInferenceMs}ms" else ""
                         val isYtMode = state.outputMode == XrOutputMode.YOUTUBE_VR_APERTURE
+                        val isGiantMode = state.outputMode == XrOutputMode.GIANT_SCREEN
                         val effDist = XrStereoMath.computeImaxEffectiveDistance(state.virtualDistanceMeters, state.imaxConfig.seatingRow.distanceMultiplier)
                         val (wM, _) = XrStereoMath.cinemaScreenDimensionsMeters(state.imaxConfig.screenSize.diagonalInches)
                         val fov = XrStereoMath.computeHorizontalFovDeg(wM, effDist)
-                        val modeLabel = if (isYtMode) {
-                            String.format(Locale.US, "YT VR %.0f%%", state.ytVrConfig.lensFill * 100f)
-                        } else {
-                            "${state.outputMode.displayName} · ${state.imaxConfig.screenSize.badge} ${state.imaxConfig.seatingRow.badge} (${fov.toInt()}°)"
+                        val modeLabel = when {
+                            isYtMode -> String.format(Locale.US, "YT VR %.0f%%", state.ytVrConfig.lensFill * 100f)
+                            isGiantMode -> {
+                                val gs = state.giantScreenConfig
+                                val targetDiag = XrGiantScreenMath.effectiveTargetDiagonalFovDeg(gs)
+                                val geom = XrGiantScreenMath.computeVirtualScreenGeometry(
+                                    diagonalFovDeg = targetDiag,
+                                    distanceMeters = gs.virtualDistanceMeters,
+                                    aspectRatio = state.aspectMode.targetRatio ?: (16f / 9f),
+                                )
+                                val ppd = XrGiantScreenMath.computePerEyePpd(
+                                    displayWidthPx = state.telemetry.displayWidthPx.takeIf { it > 0 } ?: state.capabilities?.maxDisplayWidthPx ?: 2376,
+                                    displayHeightPx = state.telemetry.displayHeightPx.takeIf { it > 0 } ?: state.capabilities?.maxDisplayHeightPx ?: 968,
+                                    sourceVideoWidthPx = state.playback.videoWidth,
+                                    sourceVideoHeightPx = state.playback.videoHeight,
+                                    inputLayout = state.inputLayout,
+                                    geometry = geom,
+                                    viewerFovHorizontalDeg = gs.viewerFovHorizontalDeg,
+                                    viewerFovVerticalDeg = gs.viewerFovVerticalDeg,
+                                )
+                                String.format(
+                                    Locale.US,
+                                    "GIANT %.0f° · %.0f\" @ %.0fm · ~%.1f PPD",
+                                    geom.diagonalFovDeg,
+                                    geom.diagonalInches,
+                                    geom.distanceMeters,
+                                    ppd.effectiveVideoHorizontalPpd,
+                                )
+                            }
+                            else -> "${state.outputMode.displayName} · ${state.imaxConfig.screenSize.badge} ${state.imaxConfig.seatingRow.badge} (${fov.toInt()}°)"
                         }
                         Text(
                             "${state.inputLayout.badge} · ${state.depthPreset.badge} · $modeLabel · $fpsStr$aiTag$trackingTag$thermalTag",
@@ -356,6 +385,31 @@ fun VanguardXrPlayerOverlay(
                                     accent = Color(0xFF80D8FF),
                                 ) { viewModel.updateYtVrConfig { it.copy(inwardOffset = inw) } }
                             }
+                        } else if (state.outputMode == XrOutputMode.GIANT_SCREEN) {
+                            listOf(
+                                XrAngularFovPreset.RAYNEO_46,
+                                XrAngularFovPreset.CINEMA_WIDE_60,
+                                XrAngularFovPreset.IMMERSIVE_75,
+                                XrAngularFovPreset.PANORAMIC_90,
+                            ).forEach { preset ->
+                                XrOverlayChip(
+                                    text = preset.badge,
+                                    selected = state.giantScreenConfig.fovPreset == preset,
+                                    accent = Color(0xFFFFD54F),
+                                ) { viewModel.updateGiantScreenConfig { it.copy(fovPreset = preset) } }
+                            }
+                            listOf(6f, 10f, 15f, 20f).forEach { dist ->
+                                XrOverlayChip(
+                                    text = "${dist.toInt()}m",
+                                    selected = kotlin.math.abs(state.giantScreenConfig.virtualDistanceMeters - dist) < 0.5f,
+                                    accent = XrCyan,
+                                ) { viewModel.updateGiantScreenConfig { it.copy(virtualDistanceMeters = dist) } }
+                            }
+                            XrOverlayChip(
+                                text = "Guía",
+                                selected = state.giantScreenConfig.showOpticalGuide,
+                                accent = XrEmerald,
+                            ) { viewModel.updateGiantScreenConfig { it.copy(showOpticalGuide = !it.showOpticalGuide) } }
                         } else if (!isCalibration) {
                             XrCinemaScreenSize.entries.forEach { size ->
                                 XrOverlayChip(size.badge, state.imaxConfig.screenSize == size, Color(0xFFFFD54F)) {

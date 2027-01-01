@@ -79,3 +79,16 @@
   - Nuevo estimador multi-prior a 120 FPS: perspectiva suelo/cielo corregida, domo focal central, contraste de textura multiescala (foco vs bokeh), saturación/calidez atmosférica con penalización de cielo frío, refinamiento horizontal de 3 muestras, amortiguación de halos en siluetas y **Contrast-Adaptive Sharpening (`CAS`)**.
   - Presets persistidos con 1 toque en el HUD (`3D SUAVE`, `3D BAL`, `3D PLUS`, `3D MAX`) + sliders de `depthIntensity`, `depthContrast` y `edgePop`.
 - Toda confirmación final de fusión binocular y comodidad ocular requiere prueba física dentro del visor **Shinecon**.
+
+---
+
+## 6. Vanguard Giant Screen — Mobile Optical Cinema Engine (`uOutputMode == 5`)
+
+- **Objetivo:** reproducir la geometría angular exacta de pantallas virtuales de gran formato (incluyendo la referencia **RayNeo Air 3s Pro**: `201"` a `6 m` = `5.105 m` diagonal ≈ **`46.1°` diagonal**) usando el panel del teléfono + lentes SHINECON, manteniendo **independientes** el tamaño angular de pantalla y la disparidad estereoscópica 3D.
+- **Archivos:** `XrGiantScreenMath.kt` (geometría pura + PPD honesto por ojo), `XrAngularFovPreset` / `XrGiantScreenConfig` en `XrContracts.kt`, persistencia independiente en `XrPreferencesStore.kt`, shader `uOutputMode == 5` en `XrShaders.kt`, uniforms en `VanguardXrGlView.kt`, controles en `VanguardXrScreen.kt` (tercera configuración independiente en pestaña Cine), chips rápidos en `VanguardXrPlayerOverlay.kt` y campos físicos en `XrDiagnosticsReport.kt`.
+- **Modos angulares:** `46° RayNeo Ref`, `60° Cine Amplio`, `75° Envolvente`, `90° Panorámico` y `Personalizado (28°–100°)` a distancias virtuales de `3.5–20 m` (chips rápidos `6 / 10 / 15 / 20 m`).
+- **Benchmark honesto de PPD (ley física real):**
+  - El panel físico del teléfono y la lente fijan el techo de `PPD` (`panelEyeWidthPx / viewerFovHorizontalDeg`). Por ejemplo, un panel cover `2376×968` dividido por ojo (`1188 px`) a `85°` H da **`~14.0 PPD`** (estimación sin medición óptica física), frente a `49 PPD` en los dos paneles micro-OLED `1920×1080` de RayNeo Air 3s Pro.
+  - En fuentes `SBS_HALF` (`960 px/ojo` desde `1920×1080`), ampliar a `90°` vuelve el video *source-limited* y reduce aún más el PPD efectivo frente a `46°`.
+- **Nitidez central fija:** el realce CAS central (`centralSharpnessBoost`) opera alrededor del eje óptico fijo de la lente; **no** es *foveated rendering* con seguimiento ocular.
+- **Calibración física SHINECON pendiente:** los perfiles incluyen ahora `viewerModelLabel` (`SKU por confirmar`), `screenToLensMm` e `interLensMm` para registrar la medición real cuando se confirme el SKU exacto de las SHINECON de segunda generación.

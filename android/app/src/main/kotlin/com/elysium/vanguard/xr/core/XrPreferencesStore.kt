@@ -122,6 +122,15 @@ class XrPreferencesStore(context: Context) {
         prefs.edit().putString(KEY_IMAX_CONFIG, json.encodeToString(config)).apply()
     }
 
+    fun loadGiantScreenConfig(): XrGiantScreenConfig {
+        val raw = prefs.getString(KEY_GIANT_SCREEN_CONFIG, null) ?: return XrGiantScreenConfig()
+        return runCatching { json.decodeFromString<XrGiantScreenConfig>(raw) }.getOrDefault(XrGiantScreenConfig())
+    }
+
+    fun saveGiantScreenConfig(config: XrGiantScreenConfig) {
+        prefs.edit().putString(KEY_GIANT_SCREEN_CONFIG, json.encodeToString(config)).apply()
+    }
+
     private inline fun <reified T : Enum<T>> loadEnum(key: String, default: T): T {
         val raw = prefs.getString(key, null) ?: return default
         return runCatching { enumValueOf<T>(raw) }.getOrDefault(default)
@@ -149,6 +158,7 @@ class XrPreferencesStore(context: Context) {
         private const val KEY_DEPTH_PRESET = "last_depth_preset"
         private const val KEY_YTVR_CONFIG = "yt_vr_config_json"
         private const val KEY_IMAX_CONFIG = "imax_config_json"
+        private const val KEY_GIANT_SCREEN_CONFIG = "giant_screen_config_json"
         private const val MAX_CUSTOM_PROFILES = 12
         private const val MAX_LIBRARY_ITEMS = 40
     }

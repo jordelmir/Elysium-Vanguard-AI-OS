@@ -76,6 +76,12 @@ object XrShaders {
         uniform float uImaxTilt;
         uniform float uImaxAmbilight;
 
+        // Independent Vanguard Giant Screen (Mobile Optical Cinema Engine) config
+        uniform vec2 uGiantFill;         // exact angular fraction of visor lens FOV (X, Y)
+        uniform float uGiantCurvature;   // optional gentle cylindrical wrap (0 = flat geometric plane)
+        uniform float uGiantCenterSharp; // fixed-center perceptual sharpness boost (NOT eye tracking)
+        uniform int uGiantGuide;         // 1 = subtle alignment/fusion reticle
+
         varying vec2 vUv;
 
         float luma(vec3 c) {
@@ -396,6 +402,77 @@ object XrShaders {
                     col *= mix(1.0, vig, uYtVignette);
                 }
                 gl_FragColor = vec4(col * clamp(edgeSoft + 0.15, 0.0, 1.0), 1.0);
+                return;
+            }
+
+            // ── Mode 5: Vanguard Giant Screen (Angular Optical Cinema Engine) ──
+            // Decouples apparent angular screen size (46° RayNeo ref .. 90°) from stereo depth.
+            // Applies optional Cardboard-style radial lens distortion + fixed-center clarity boost.
+            if (uOutputMode == 5) {
+                vec2 p = vUv * 2.0 - 1.0;
+                p.x += uEyeSign * (0.11 + uIpdShift);
+                p.y += uVerticalOffset;
+                p /= max(uEyeScale, 0.5);
+                if (abs(uDistortionK1) > 0.0001 || abs(uDistortionK2) > 0.0001) {
+                    p = barrelDistort(p, uDistortionK1, uDistortionK2);
+                }
+                p += uHeadPan;
+
+                // Optional cylindrical wrap (0 = mathematically flat virtual cinema screen)
+                if (uGiantCurvature > 0.001) {
+                    float gx2 = p.x * p.x;
+                    p.y *= (1.0 + uGiantCurvature * 0.36 * gx2);
+                    p.x *= (1.0 - uGiantCurvature * 0.12 * gx2);
+                }
+
+                // Project screen according to exact target angular FOV vs viewer lens FOV
+                vec2 fill = max(uGiantFill, vec2(0.15));
+                vec2 screenCoord = p / fill;
+
+                if (abs(screenCoord.x) > 1.0 || abs(screenCoord.y) > 1.0) {
+                    // Pure OLED black surround maximizes perceived contrast & fusion comfort
+                    vec3 bg = vec3(0.0);
+                    if (uGiantGuide == 1) {
+                        float edgeDist = max(abs(screenCoord.x) - 1.0, abs(screenCoord.y) - 1.0);
+                        float outerLine = 1.0 - smoothstep(0.0, 0.014, edgeDist);
+                        vec3 guideCol = (uEyeSign < 0.0) ? vec3(0.0, 0.85, 1.0) : vec3(0.22, 1.0, 0.55);
+                        bg = guideCol * outerLine * 0.45;
+                    }
+                    gl_FragColor = vec4(bg, 1.0);
+                    return;
+                }
+
+                vec2 norm = (screenCoord * 0.5 + 0.5);
+                norm = (norm - 0.5) * uCropScale + 0.5;
+                vec2 localUv = mix(uEyeUvMin, uEyeUvMax, clamp(norm, 0.0, 1.0));
+
+                // Fixed-center perceptual sharpness boost (honestly NOT eye-tracked foveation)
+                float distFromCenter = length(screenCoord);
+                float sweetSpot = 1.0 - smoothstep(0.25, 0.95, distFromCenter);
+                float centerBoost = clamp(uGiantCenterSharp, 0.0, 0.85) * sweetSpot * 0.48;
+
+                vec3 col = applyStereoAndSharpen(localUv, p, true);
+                if (centerBoost > 0.01) {
+                    vec3 crisp = sampleWithSharpen(localUv, centerBoost);
+                    col = mix(col, crisp, sweetSpot * 0.65);
+                }
+
+                // Subtle lens vignette only in outer periphery
+                if (uVignette > 0.001) {
+                    float vig = smoothstep(1.32, 0.72, length(p));
+                    col *= mix(1.0, vig, uVignette * 0.45);
+                }
+
+                // Razor-clean optical alignment & fusion reticle when enabled
+                if (uGiantGuide == 1) {
+                    float frame = smoothstep(0.975, 0.995, max(abs(screenCoord.x), abs(screenCoord.y)));
+                    float tickH = (1.0 - smoothstep(0.003, 0.010, abs(screenCoord.y))) * step(abs(screenCoord.x), 0.055);
+                    float tickV = (1.0 - smoothstep(0.003, 0.010, abs(screenCoord.x))) * step(abs(screenCoord.y), 0.055);
+                    vec3 tint = (uEyeSign < 0.0) ? vec3(0.0, 0.90, 1.0) : vec3(0.25, 1.0, 0.58);
+                    col = mix(col, tint, clamp(frame * 0.65 + (tickH + tickV) * 0.55, 0.0, 0.85));
+                }
+
+                gl_FragColor = vec4(col, 1.0);
                 return;
             }
 

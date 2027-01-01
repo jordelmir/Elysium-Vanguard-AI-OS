@@ -97,9 +97,66 @@ enum class XrOutputMode(val displayName: String, val isDualEye: Boolean) {
     FLAT_CINEMA("Cine 2D", false),
     SBS_DUAL_EYE("Visor SBS", true),
     YOUTUBE_VR_APERTURE("YT VR Óptico", true),
+    GIANT_SCREEN("Giant Screen", true),
     DEPTH_MAP_DEBUG("Mapa Profundidad", false),
     CALIBRATION_GRID("Patrón Óptico", true),
 }
+
+@Serializable
+enum class XrAngularFovPreset(
+    val displayName: String,
+    val badge: String,
+    val diagonalFovDeg: Float,
+    val honestNote: String,
+) {
+    RAYNEO_46(
+        displayName = "46° RayNeo Ref",
+        badge = "46°",
+        diagonalFovDeg = 46.1f,
+        honestNote = "Mismo ángulo diagonal que RayNeo Air 3s Pro (201\" a 6 m). Máxima nitidez por grado.",
+    ),
+    CINEMA_WIDE_60(
+        displayName = "60° Cine Amplio",
+        badge = "60°",
+        diagonalFovDeg = 60f,
+        honestNote = "Cine virtual de gran formato equilibrado entre tamaño aparente y PPD.",
+    ),
+    IMMERSIVE_75(
+        displayName = "75° Envolvente",
+        badge = "75°",
+        diagonalFovDeg = 75f,
+        honestNote = "Experiencia muy envolvente; reduce PPD respecto a 46°.",
+    ),
+    PANORAMIC_90(
+        displayName = "90° Panorámico",
+        badge = "90°",
+        diagonalFovDeg = 90f,
+        honestNote = "Objetivo experimental amplio; la nitidez periférica depende de las lentes reales del visor.",
+    ),
+    CUSTOM(
+        displayName = "Personalizado",
+        badge = "CUSTOM",
+        diagonalFovDeg = 0f,
+        honestNote = "Ángulo diagonal definido manualmente según calibración física.",
+    ),
+}
+
+/**
+ * Independent configuration for Vanguard Giant Screen (Mobile Optical Cinema Engine).
+ * Keeps apparent angular size strictly separated from stereoscopic depth disparity.
+ */
+@Serializable
+data class XrGiantScreenConfig(
+    val fovPreset: XrAngularFovPreset = XrAngularFovPreset.RAYNEO_46,
+    val customDiagonalFovDeg: Float = 46.1f,
+    val virtualDistanceMeters: Float = 6.0f,
+    val viewerFovHorizontalDeg: Float = 85f,
+    val viewerFovVerticalDeg: Float = 56f,
+    val screenCurvature: Float = 0.06f,
+    val centralSharpnessBoost: Float = 0.25f,
+    val dualEyeSbs: Boolean = true,
+    val showOpticalGuide: Boolean = false,
+)
 
 @Serializable
 enum class XrCinemaScreenSize(
@@ -244,6 +301,9 @@ data class XrOpticalProfile(
     val convergenceNudge: Float = 0.007f,
     val depthContrast: Float = 1.22f,
     val edgePop: Float = 0.22f,
+    val viewerModelLabel: String = "SHINECON (SKU por confirmar)",
+    val screenToLensMm: Float = 39f,
+    val interLensMm: Float = 63f,
 ) {
     companion object {
         val SAFE_SHINECON = XrOpticalProfile()

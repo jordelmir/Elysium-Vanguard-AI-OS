@@ -50,10 +50,12 @@ object XrDiagnosticsReport {
         )
         appendLine("GPU %: ${telemetry.gpuUtilizationLabel}")
         appendLine()
-        appendLine("Perfil óptico: ${profile.name} (${profile.id})")
+        appendLine("Perfil óptico: ${profile.name} (${profile.id}) · Visor: ${profile.viewerModelLabel}")
         appendLine(
-            "  k1=%.3f k2=%.3f ca=%.4f ipd=%.3f scale=%.2f swap=%s curve=%.2f depth=%.3f sep=%.3f".format(
+            "  screenToLens=%.1f mm interLens=%.1f mm k1=%.3f k2=%.3f ca=%.4f ipd=%.3f scale=%.2f swap=%s curve=%.2f depth=%.3f sep=%.3f".format(
                 Locale.US,
+                profile.screenToLensMm,
+                profile.interLensMm,
                 profile.lensDistortionK1,
                 profile.lensDistortionK2,
                 profile.chromaticAberration,

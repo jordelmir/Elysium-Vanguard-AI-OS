@@ -127,3 +127,15 @@
 # ── PdfBox / JPX Decoder (Optional JP2Decoder) ──────────────────────────────
 -dontwarn com.gemalto.jp2.JP2Decoder
 -dontwarn com.tom_roush.pdfbox.filter.JPXFilter
+
+# ── Vanguard XR / LiteRT 1.4.2 (on-device ZipDepth stereo inference) ─────────
+-keep class org.tensorflow.lite.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }
+-dontwarn org.tensorflow.lite.**
+-dontwarn com.google.ai.edge.litert.**
+-keep class com.elysium369.meet.ui.screens.xr.** { *; }
+-keep class com.elysium.vanguard.xr.** { *; }
+-keep class com.elysium.depth.** { *; }
+
+# ── RecordShield Dual Camera & Foreground Service ────────────────────────────
+-keep class com.elysium.vanguard.recordshield.** { *; }

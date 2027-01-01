@@ -12,6 +12,7 @@ import com.elysium.vanguard.xr.core.XrCinemaScreenSize
 import com.elysium.vanguard.xr.core.XrDepthPreset
 import com.elysium.vanguard.xr.core.XrDeviceCapabilities
 import com.elysium.vanguard.xr.core.XrError
+import com.elysium.vanguard.xr.core.XrGiantScreenConfig
 import com.elysium.vanguard.xr.core.XrImaxConfig
 import com.elysium.vanguard.xr.core.XrInputStereoLayout
 import com.elysium.vanguard.xr.core.XrInstalledGameStatus
@@ -30,6 +31,7 @@ import com.elysium.vanguard.xr.media.XrMediaInspector
 import com.elysium.vanguard.xr.renderer.XrPlaybackSnapshot
 import com.elysium.vanguard.xr.renderer.XrRenderParams
 import com.elysium.vanguard.xr.stereo.XrFrameStats
+import com.elysium.vanguard.xr.stereo.XrGiantScreenMath
 import com.elysium.vanguard.xr.stereo.XrStereoMath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +48,7 @@ data class VanguardXrUiState(
     val opticalProfile: XrOpticalProfile = XrOpticalProfile.SAFE_SHINECON,
     val ytVrConfig: XrYtVrConfig = XrYtVrConfig(),
     val imaxConfig: XrImaxConfig = XrImaxConfig(),
+    val giantScreenConfig: XrGiantScreenConfig = XrGiantScreenConfig(),
     val depthPreset: XrDepthPreset = XrDepthPreset.EQUILIBRADO,
     val customProfiles: List<XrOpticalProfile> = emptyList(),
     val performanceProfile: XrPerformanceProfile = XrPerformanceProfile.BALANCED,
@@ -75,6 +78,7 @@ data class VanguardXrUiState(
         opticalProfile = opticalProfile,
         ytVrConfig = ytVrConfig,
         imaxConfig = imaxConfig,
+        giantScreenConfig = giantScreenConfig,
         performanceProfile = performanceProfile,
         targetRefreshHz = telemetry.displayRefreshHz.takeIf { it > 0f } ?: 60f,
         headTracking3Dof = headTracking3Dof,
@@ -91,6 +95,7 @@ class VanguardXrViewModel(application: Application) : AndroidViewModel(applicati
             opticalProfile = store.loadActiveProfile(),
             ytVrConfig = store.loadYtVrConfig(),
             imaxConfig = store.loadImaxConfig(),
+            giantScreenConfig = store.loadGiantScreenConfig(),
             depthPreset = store.loadDepthPreset(),
             customProfiles = store.loadCustomProfiles(),
             performanceProfile = store.loadPerformanceProfile(),
@@ -293,6 +298,30 @@ class VanguardXrViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 outputMode = XrOutputMode.YOUTUBE_VR_APERTURE,
+                isFullscreenPlayerOpen = true,
+                runtimeState = XrRuntimeState.RENDERING,
+            )
+        }
+    }
+
+    fun updateGiantScreenConfig(transform: (XrGiantScreenConfig) -> XrGiantScreenConfig) {
+        val safe = XrGiantScreenMath.sanitizeConfig(transform(_uiState.value.giantScreenConfig))
+        store.saveGiantScreenConfig(safe)
+        _uiState.update { it.copy(giantScreenConfig = safe) }
+    }
+
+    fun resetGiantScreenConfig() {
+        val def = XrGiantScreenConfig()
+        store.saveGiantScreenConfig(def)
+        _uiState.update { it.copy(giantScreenConfig = def, statusBanner = "Giant Screen restablecido (46° RayNeo Ref)") }
+    }
+
+    fun openGiantScreenPlayer() {
+        if (_uiState.value.selectedMedia == null) return
+        store.saveLastOutputMode(XrOutputMode.GIANT_SCREEN)
+        _uiState.update {
+            it.copy(
+                outputMode = XrOutputMode.GIANT_SCREEN,
                 isFullscreenPlayerOpen = true,
                 runtimeState = XrRuntimeState.RENDERING,
             )
