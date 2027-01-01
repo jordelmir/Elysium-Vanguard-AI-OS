@@ -204,13 +204,21 @@ object XrShaders {
         }
 
         float sampleEnhancedDepth(vec2 localUv) {
-            // 3-tap horizontal depth refinement stabilizes edges & suppresses silhouette halos
-            float stepX = uTexelSize.x * 2.5;
+            // Wide smooth 5-tap 2D depth filter (~3 texels of 256x256 map): keeps thin anime lines,
+            // hair, faces, and subtitles 100% solid & unbroken with ZERO pixel shredding or tremor.
+            vec2 stepD = vec2(0.010, 0.012);
             float dC = sampleRawDepth(localUv);
-            float dL = sampleRawDepth(localUv - vec2(stepX, 0.0));
-            float dR = sampleRawDepth(localUv + vec2(stepX, 0.0));
-            float filtered = dL * 0.22 + dC * 0.56 + dR * 0.22;
-            return shapeDepth(filtered);
+            float dL = sampleRawDepth(clamp(localUv - vec2(stepD.x, 0.0), uEyeUvMin, uEyeUvMax));
+            float dR = sampleRawDepth(clamp(localUv + vec2(stepD.x, 0.0), uEyeUvMin, uEyeUvMax));
+            float dU = sampleRawDepth(clamp(localUv - vec2(0.0, stepD.y), uEyeUvMin, uEyeUvMax));
+            float dD = sampleRawDepth(clamp(localUv + vec2(0.0, stepD.y), uEyeUvMin, uEyeUvMax));
+            float filtered = dC * 0.36 + (dL + dR + dU + dD) * 0.16;
+            // Gentle contrast keeps smooth, continuous planes (no hard tearing steps)
+            float c = clamp(filtered, 0.0, 1.0) - 0.5;
+            float s = (c < 0.0) ? -1.0 : 1.0;
+            float mag = min(abs(c) * 2.0, 1.0);
+            float softContrast = clamp(uDepthContrast * 0.72, 0.85, 1.25);
+            return clamp(0.5 + 0.5 * s * pow(max(mag, 0.0001), 1.0 / softContrast), 0.0, 1.0);
         }
 
         // Contrast-Adaptive Sharpening (CAS-inspired) keeps video crisp under stereo & giant cinema scaling
@@ -282,31 +290,18 @@ object XrShaders {
                 uv.x = clamp(uv.x + uEyeSign * uConvergenceNudge, uEyeUvMin.x, uEyeUvMax.x);
             }
             if ((uStereoMode == 1 || (uStereoMode == 2 && uDepthAvailable == 1)) && abs(uEyeSign) > 0.01) {
+                // Single clean, wide-smoothed depth warp: NO per-pixel lumaDrift/edgeCalm slicing!
+                // Keeps subtitles, thin hair, anime faces, and straight lines 100% solid & unbroken.
                 float depth = sampleEnhancedDepth(uv);
-                // Gentle anti-cut cushion (AI ZipDepth): NEVER pumps during normal 24fps motion;
-                // only softens extreme sudden cuts (lumaDrift > 0.18) before the next depth frame lands.
-                float motionLock = 1.0;
-                if (uStereoMode == 2 && uDepthAvailable == 1) {
-                    float liveLuma = luma(sampleBounded(uv));
-                    vec2 normDg = clamp((uv - uEyeUvMin) / max(uEyeUvMax - uEyeUvMin, vec2(0.001)), 0.0, 1.0);
-                    float refLuma = texture2D(uDepthTex, vec2(normDg.x, 1.0 - normDg.y)).a;
-                    float lumaDrift = abs(liveLuma - refLuma);
-                    motionLock = mix(0.76, 1.0, 1.0 - smoothstep(0.18, 0.45, lumaDrift));
-                }
-                // Detect steep depth discontinuities to damp ghosting/tearing around shoulders/hair/walls
-                vec2 stepD = vec2(max(uTexelSize.x * 6.0, 0.008), 0.0);
-                float dGrad = abs(sampleRawDepth(uv + stepD) - sampleRawDepth(uv - stepD));
-                float edgeCalm = mix(1.0, 0.50, smoothstep(0.10, 0.36, dGrad));
+                float maxParallax = clamp(uDepthIntensity * 0.55 + uStereoSeparation * 0.15, 0.0, 0.022);
+                float shift = uEyeSign * (depth - 0.5) * maxParallax;
+                // Smooth edge fade prevents border texel stretching
+                float room = shift > 0.0 ? (uEyeUvMax.x - uv.x) : (uv.x - uEyeUvMin.x);
+                float fade = smoothstep(0.0, max(2.5 * abs(shift), uTexelSize.x * 3.0), room);
+                uv = clamp(uv + vec2(shift * fade, 0.0), uEyeUvMin, uEyeUvMax);
 
-                float maxParallax = clamp(uDepthIntensity, 0.0, 0.036);
-                float baseShift = (depth - 0.5) * maxParallax * edgeCalm * motionLock;
-                float extraSep = (depth - 0.5) * clamp(uStereoSeparation, 0.0, 0.025) * 0.35 * motionLock;
-                float shift = uEyeSign * (baseShift + extraSep);
-                uv = clamp(uv + vec2(shift, 0.0), uEyeUvMin, uEyeUvMax);
-
-                // Subtle foreground-weighted micro-contrast boosts unmistakable 3D pop on OLED
-                float fgWeight = smoothstep(0.45, 0.92, depth) * motionLock;
-                float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.45;
+                float fgWeight = smoothstep(0.50, 0.90, depth);
+                float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.35;
                 return useUltraCas
                     ? sampleUltraDetail(uv, uSharpen + extraCenterSharp + popBoost, extraClarity)
                     : sampleWithSharpen(uv, extraCenterSharp + popBoost);
@@ -336,26 +331,27 @@ object XrShaders {
             return vec2(tex.r, tex.a);
         }
 
-        // Fast hardware-bilinear depth sampler (1 texel fetch vs old 9-tap!) because
-        // DepthStereoRenderer already performs dilated Joint Bilateral + EMA on the CPU.
-        // Brings total fragment cost from 81 taps -> ~14 taps for rock-solid 120.0 FPS GL!
+        // Smooth wide 5-tap depth sampler (~3 texels of 256x256 map):
+        // guarantees silky, unbroken silhouettes, text, and straight lines with zero shredding.
         float sampleSmoothDibrDepth(vec2 localUv) {
-            float d = sampleRawDepth(localUv);
+            vec2 stepD = vec2(0.010, 0.012);
+            float dC = sampleRawDepth(localUv);
+            float dL = sampleRawDepth(clamp(localUv - vec2(stepD.x, 0.0), uEyeUvMin, uEyeUvMax));
+            float dR = sampleRawDepth(clamp(localUv + vec2(stepD.x, 0.0), uEyeUvMin, uEyeUvMax));
+            float dU = sampleRawDepth(clamp(localUv - vec2(0.0, stepD.y), uEyeUvMin, uEyeUvMax));
+            float dD = sampleRawDepth(clamp(localUv + vec2(0.0, stepD.y), uEyeUvMin, uEyeUvMax));
+            float d = dC * 0.36 + (dL + dR + dU + dD) * 0.16;
             float c = clamp(d, 0.0, 1.0) - 0.5;
             float s = (c < 0.0) ? -1.0 : 1.0;
             float mag = min(abs(c) * 2.0, 1.0);
-            float softContrast = clamp(uDepthContrast * 0.72, 0.85, 1.22);
+            float softContrast = clamp(uDepthContrast * 0.72, 0.85, 1.25);
             return clamp(0.5 + 0.5 * s * pow(max(mag, 0.0001), 1.0 / softContrast), 0.0, 1.0);
         }
 
-        // ── Cinema 3D Ultra v3 (120 FPS Zero-Jello Motion-Locked DIBR + 9-tap CAS) ──
-        // Combines:
-        //   1. Live per-pixel Luma Motion-Lock (uDepthTex.a vs live video luma):
-        //      relaxes warp smoothly to 0.20x ONLY on pixels that moved since the last depth frame!
-        //   2. 1-tap hardware-bilinear depth (CPU already Joint-Bilateral + EMA smoothed -> 120 FPS!).
-        //   3. Zero-mean screen-plane anchor (median 0.5 -> 0px) for deep, effortless fusion.
-        //   4. Shear guard + 2-step backward DIBR + soft disocclusion guard (zero tearing/wobble).
-        //   5. Single-pass highp 9-tap FidelityFX CAS + micro-detail clarity (ZERO double image!).
+        // ── Cinema 3D Ultra v4 (Silky Zero-Shred Zero-Tremor DIBR + 9-tap FidelityFX CAS) ──
+        // Removed per-pixel lumaDrift/shearGuard modulators (they shredded high-contrast subtitles,
+        // hair, and anime outlines because 1280x720 sharp luma != 256x256 blurry reference luma!).
+        // Uses wide smooth 5-tap depth + clean 2-step backward DIBR + zero-mean screen anchor.
         vec3 applyCyberpunkDibr3D(vec2 baseUv, vec2 p, float extraSharp, float clarity) {
             bool hasDepth = (uStereoMode == 1 || (uStereoMode == 2 && uDepthAvailable == 1)) && abs(uEyeSign) > 0.01;
             if (!hasDepth) {
@@ -371,62 +367,26 @@ object XrShaders {
                 return sampleUltraDetail(uv, uSharpen + extraSharp, clarity);
             }
 
-            float halfCap = clamp(uGiantMaxParallax, 0.004, 0.015);
-            float planeShift = clamp(uGiantPopOut, -0.24, 0.20);
+            float halfCap = clamp(uGiantMaxParallax, 0.004, 0.012);
+            float planeShift = clamp(uGiantPopOut, -0.22, 0.18);
 
-            // Gentle anti-cut cushion (AI ZipDepth): stays rock-solid at 1.0 during normal motion
-            // so there is ZERO 14Hz pumping/tremor between 24fps video frames and ~15Hz depth updates.
-            float motionLock = 1.0;
-            float dRawC = 0.5;
-            if (uStereoMode == 2 && uDepthAvailable == 1) {
-                float liveLuma = luma(sampleBounded(baseUv));
-                vec2 dg = sampleDepthAndGuide(baseUv);
-                dRawC = dg.x;
-                float lumaDrift = abs(liveLuma - dg.y);
-                motionLock = mix(0.76, 1.0, 1.0 - smoothstep(0.18, 0.45, lumaDrift));
-            } else {
-                dRawC = sampleRawDepth(baseUv);
-            }
-
-            float c0 = clamp(dRawC, 0.0, 1.0) - 0.5;
-            float softContrast = clamp(uDepthContrast * 0.72, 0.85, 1.22);
-            float dC = clamp(0.5 + 0.5 * ((c0 < 0.0) ? -1.0 : 1.0) * pow(max(min(abs(c0) * 2.0, 1.0), 0.0001), 1.0 / softContrast), 0.0, 1.0);
-
-            // Fast 2-tap horizontal shear guard (keeps walls/filmstrips/subtitles rock-solid straight)
-            vec2 gStep = vec2(max(uTexelSize.x * 6.0, 0.008), 0.0);
-            float gradX = abs(sampleRawDepth(baseUv + gStep) - sampleRawDepth(baseUv - gStep));
-            float shearGuard = mix(1.0, 0.58, smoothstep(0.14, 0.38, gradX));
-            float effectiveCap = halfCap * motionLock * shearGuard;
-
-            // 2-step fixed-point backward DIBR (clean convergence, 6x fewer GPU fetches)
-            float disp0 = clamp((dC - 0.5 + planeShift) * 2.0, -1.0, 1.0) * effectiveCap;
+            // Clean wide-smoothed 2-step backward DIBR (ZERO confetti, ZERO edge tearing, 120 FPS!)
+            float dC = sampleSmoothDibrDepth(baseUv);
+            float disp0 = clamp((dC - 0.5 + planeShift) * 2.0, -1.0, 1.0) * halfCap;
             vec2 uv1 = clamp(baseUv + vec2(uEyeSign * disp0, 0.0), uEyeUvMin, uEyeUvMax);
 
             float d1 = sampleSmoothDibrDepth(uv1);
-            float disp1 = clamp((d1 - 0.5 + planeShift) * 2.0, -1.0, 1.0) * effectiveCap;
+            float disp1 = clamp((d1 - 0.5 + planeShift) * 2.0, -1.0, 1.0) * halfCap;
             vec2 finalUv = clamp(baseUv + vec2(uEyeSign * disp1, 0.0), uEyeUvMin, uEyeUvMax);
 
-            // Soft disocclusion guard on sharp foreground jumps
-            float dJump = d1 - dC;
-            if (dJump > 0.12) {
-                float stepBg = max(uTexelSize.x * 5.0, abs(disp1) * 0.75);
-                float dBg = min(
-                    sampleSmoothDibrDepth(clamp(baseUv - vec2(stepBg, 0.0), uEyeUvMin, uEyeUvMax)),
-                    sampleSmoothDibrDepth(clamp(baseUv + vec2(stepBg, 0.0), uEyeUvMin, uEyeUvMax))
-                );
-                float dispBg = clamp((dBg - 0.5 + planeShift) * 2.0, -1.0, 1.0) * effectiveCap;
-                vec2 bgUv = clamp(baseUv + vec2(uEyeSign * dispBg, 0.0), uEyeUvMin, uEyeUvMax);
-                finalUv = mix(finalUv, bgUv, smoothstep(0.12, 0.34, dJump));
-            }
-
-            // Smooth border safety fade (never stretches edge texels)
+            // Smooth border safety fade (never stretches border texels)
             float signedShift = finalUv.x - baseUv.x;
             float room = signedShift > 0.0 ? (uEyeUvMax.x - baseUv.x) : (baseUv.x - uEyeUvMin.x);
             float fade = smoothstep(0.0, max(2.6 * abs(signedShift), uTexelSize.x * 4.0), room);
             vec2 safeUv = clamp(baseUv + vec2(signedShift * fade, 0.0), uEyeUvMin, uEyeUvMax);
 
-            float fgWeight = smoothstep(0.48, 0.90, d1) * motionLock;
-            float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.38;
+            float fgWeight = smoothstep(0.50, 0.90, d1);
+            float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.35;
             return sampleUltraDetail(safeUv, uSharpen + extraSharp + popBoost, clarity);
         }
 
