@@ -279,9 +279,10 @@ private class XrVideoRenderer(
     private var uImaxDistanceScale = -1
     private var uImaxTilt = -1
     private var uImaxAmbilight = -1
-    private var uGiantFill = -1
+    private var uGiantScale = -1
     private var uGiantCurvature = -1
     private var uGiantCenterSharp = -1
+    private var uGiantClarity = -1
     private var uGiantGuide = -1
 
     private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(QUAD_COORDS.size * 4)
@@ -586,23 +587,13 @@ private class XrVideoRenderer(
         GLES20.glUniform1f(uImaxTilt, imaxCfg.seatingRow.verticalTilt)
         GLES20.glUniform1f(uImaxAmbilight, if (eco) 0f else imaxCfg.ambilightBounce.coerceIn(0f, 1f))
 
-        // Independent Vanguard Giant Screen (Mobile Optical Cinema Engine) uniforms
-        val eyeAspectForGiant = XrStereoMath.effectiveEyeAspect(videoWidth, videoHeight, params.inputLayout)
-        val giantAspect = params.aspectMode.targetRatio ?: eyeAspectForGiant
+        // Independent Vanguard Giant Screen (Ultra-Detail Aspect-Locked Optical Cinema) uniforms
         val targetDiagFov = XrGiantScreenMath.effectiveTargetDiagonalFovDeg(giantCfg)
-        val giantGeom = XrGiantScreenMath.computeVirtualScreenGeometry(
-            diagonalFovDeg = targetDiagFov,
-            distanceMeters = giantCfg.virtualDistanceMeters,
-            aspectRatio = giantAspect,
-        )
-        val (gFillX, gFillY) = XrGiantScreenMath.computeAngularViewportFill(
-            geometry = giantGeom,
-            viewerFovHorizontalDeg = giantCfg.viewerFovHorizontalDeg,
-            viewerFovVerticalDeg = giantCfg.viewerFovVerticalDeg,
-        )
-        GLES20.glUniform2f(uGiantFill, gFillX, gFillY)
+        val giantScale = XrGiantScreenMath.computeAspectLockedGiantScale(targetDiagFov)
+        GLES20.glUniform1f(uGiantScale, giantScale)
         GLES20.glUniform1f(uGiantCurvature, if (eco) 0f else giantCfg.screenCurvature)
         GLES20.glUniform1f(uGiantCenterSharp, if (eco) 0f else giantCfg.centralSharpnessBoost)
+        GLES20.glUniform1f(uGiantClarity, if (eco) 0f else giantCfg.detailClarity)
         GLES20.glUniform1i(uGiantGuide, if (giantCfg.showOpticalGuide) 1 else 0)
         GLES20.glUniform2f(uHeadPan, headPanX, headPanY)
         GLES20.glUniform2f(
@@ -790,9 +781,10 @@ private class XrVideoRenderer(
         uImaxDistanceScale = GLES20.glGetUniformLocation(program, "uImaxDistanceScale")
         uImaxTilt = GLES20.glGetUniformLocation(program, "uImaxTilt")
         uImaxAmbilight = GLES20.glGetUniformLocation(program, "uImaxAmbilight")
-        uGiantFill = GLES20.glGetUniformLocation(program, "uGiantFill")
+        uGiantScale = GLES20.glGetUniformLocation(program, "uGiantScale")
         uGiantCurvature = GLES20.glGetUniformLocation(program, "uGiantCurvature")
         uGiantCenterSharp = GLES20.glGetUniformLocation(program, "uGiantCenterSharp")
+        uGiantClarity = GLES20.glGetUniformLocation(program, "uGiantClarity")
         uGiantGuide = GLES20.glGetUniformLocation(program, "uGiantGuide")
     }
 

@@ -868,11 +868,18 @@ private fun XrCinemaTab(
                         onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(screenCurvature = v) } },
                     )
                     XrSliderRow(
-                        label = "Nitidez central fija (sin eye-tracking)",
+                        label = "Nitidez CAS 9-tap (cero doble imagen)",
                         value = gs.centralSharpnessBoost,
                         range = 0f..XrGiantScreenMath.MAX_CENTER_SHARPNESS,
                         format = { String.format(Locale.US, "%.0f%%", it / XrGiantScreenMath.MAX_CENTER_SHARPNESS * 100f) },
                         onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(centralSharpnessBoost = v) } },
+                    )
+                    XrSliderRow(
+                        label = "Micro-detalle y claridad de texturas",
+                        value = gs.detailClarity,
+                        range = 0f..1f,
+                        format = { String.format(Locale.US, "%.0f%%", it * 100f) },
+                        onChange = { v -> viewModel.updateGiantScreenConfig { it.copy(detailClarity = v) } },
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

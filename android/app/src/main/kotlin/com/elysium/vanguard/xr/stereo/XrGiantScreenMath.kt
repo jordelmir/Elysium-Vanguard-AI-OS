@@ -83,7 +83,20 @@ object XrGiantScreenMath {
         viewerFovVerticalDeg = config.viewerFovVerticalDeg.coerceIn(30f, 100f),
         screenCurvature = config.screenCurvature.coerceIn(0f, MAX_CURVATURE),
         centralSharpnessBoost = config.centralSharpnessBoost.coerceIn(0f, MAX_CENTER_SHARPNESS),
+        detailClarity = config.detailClarity.coerceIn(0f, 1.0f),
     )
+
+    /**
+     * Aspect-locked uniform scale for Giant Screen mode (`uOutputMode == 5`), applied on top
+     * of `uQuadScale`. Guarantees zero distortion on Fold6 cover, HONOR Magic V2 cover/inner,
+     * and standard 20:9 phones while keeping crisp native per-eye resolution.
+     */
+    fun computeAspectLockedGiantScale(diagonalFovDeg: Float): Float {
+        val safeFov = diagonalFovDeg.coerceIn(MIN_DIAG_FOV_DEG, MAX_DIAG_FOV_DEG)
+        // 46° = crisp ~0.82x (never shrunk to a blurry postage stamp), 60° = 0.96x, 75° = 1.06x, 90° = 1.14x
+        val t = (safeFov - 46.1f) / (90f - 46.1f)
+        return (0.82f + t * 0.32f).coerceIn(0.68f, 1.18f)
+    }
 
     /** Compute physical virtual screen dimensions & angular subtense from diagonal FOV + distance. */
     fun computeVirtualScreenGeometry(

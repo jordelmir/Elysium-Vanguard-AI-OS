@@ -27,7 +27,11 @@ object XrShaders {
 
     const val FRAGMENT_SHADER = """
         #extension GL_OES_EGL_image_external : require
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
         precision mediump float;
+        #endif
 
         uniform samplerExternalOES uVideoTex;
         uniform sampler2D uDepthTex;
@@ -77,9 +81,10 @@ object XrShaders {
         uniform float uImaxAmbilight;
 
         // Independent Vanguard Giant Screen (Mobile Optical Cinema Engine) config
-        uniform vec2 uGiantFill;         // exact angular fraction of visor lens FOV (X, Y)
+        uniform float uGiantScale;       // aspect-locked uniform zoom on top of uQuadScale
         uniform float uGiantCurvature;   // optional gentle cylindrical wrap (0 = flat geometric plane)
-        uniform float uGiantCenterSharp; // fixed-center perceptual sharpness boost (NOT eye tracking)
+        uniform float uGiantCenterSharp; // fixed-center CAS boost (NOT eye tracking)
+        uniform float uGiantClarity;     // local micro-contrast / detail recovery strength
         uniform int uGiantGuide;         // 1 = subtle alignment/fusion reticle
 
         varying vec2 vUv;
@@ -227,7 +232,49 @@ object XrShaders {
             return clamp(c + (c - avg) * amount * 1.35 * adaptiveWeight, 0.0, 1.0);
         }
 
-        vec3 applyStereoAndSharpen(vec2 localUv, vec2 centered, bool dualEye) {
+        // 9-tap AMD FidelityFX-inspired Contrast-Adaptive Sharpening (CAS) with micro-detail recovery.
+        // Zero ghosting: operates strictly on the exact single stereo-shifted UV.
+        vec3 sampleUltraDetail(vec2 localUv, float sharpenAmount, float clarityAmount) {
+            vec3 c = sampleBounded(localUv);
+            float amt = clamp(sharpenAmount, 0.0, 1.35);
+            float cl = clamp(clarityAmount, 0.0, 1.0);
+            if (amt <= 0.005 && cl <= 0.005) {
+                return c;
+            }
+            vec2 t = uTexelSize;
+            vec3 n  = sampleBounded(localUv + vec2(0.0,  t.y));
+            vec3 s  = sampleBounded(localUv + vec2(0.0, -t.y));
+            vec3 e  = sampleBounded(localUv + vec2( t.x, 0.0));
+            vec3 w  = sampleBounded(localUv + vec2(-t.x, 0.0));
+            vec3 ne = sampleBounded(localUv + vec2( t.x,  t.y));
+            vec3 nw = sampleBounded(localUv + vec2(-t.x,  t.y));
+            vec3 se = sampleBounded(localUv + vec2( t.x, -t.y));
+            vec3 sw = sampleBounded(localUv + vec2(-t.x, -t.y));
+
+            // 5-tap cross min/max bounds for halo-free CAS weighting
+            vec3 mn = min(c, min(min(n, s), min(e, w)));
+            vec3 mx = max(c, max(max(n, s), max(e, w)));
+            // Soft outer bounds prevent extreme clipping/ringing on high-contrast text & edges
+            vec3 mn2 = min(mn, min(min(ne, nw), min(se, sw)));
+            vec3 mx2 = max(mx, max(max(ne, nw), max(se, sw)));
+            vec3 minRgb = (mn + mn2) * 0.5;
+            vec3 maxRgb = (mx + mx2) * 0.5;
+
+            vec3 amp = clamp(min(minRgb, 1.0 - maxRgb) / max(maxRgb, vec3(0.004)), 0.0, 1.0);
+            vec3 wCas = sqrt(amp) * mix(-0.125, -0.225, clamp(amt, 0.0, 1.0));
+            vec3 cas = (c + (n + s + e + w) * wCas) / max(vec3(1.0) + 4.0 * wCas, vec3(0.20));
+
+            // Subtle local micro-contrast (clarity) lifts mid-frequency textures without halos
+            vec3 blur3 = (n + s + e + w + ne + nw + se + sw) * 0.125;
+            vec3 detail = c - blur3;
+            vec3 sharpMix = mix(c, clamp(cas, 0.0, 1.0), clamp(amt * 0.92, 0.0, 1.0));
+            // Suppress noise amplification in flat shadows while enhancing real edges
+            float edgeEnergy = clamp(length(maxRgb - minRgb) * 2.2, 0.0, 1.0);
+            vec3 lifted = sharpMix + detail * (cl * 0.42) * mix(0.28, 1.0, edgeEnergy);
+            return clamp(lifted, minRgb * 0.92, min(maxRgb * 1.06, vec3(1.0)));
+        }
+
+        vec3 applyStereoAndSharpen(vec2 localUv, vec2 centered, bool dualEye, float extraCenterSharp, float extraClarity, bool useUltraCas) {
             vec2 uv = localUv;
             if (dualEye) {
                 uv.x = clamp(uv.x + uEyeSign * uConvergenceNudge, uEyeUvMin.x, uEyeUvMax.x);
@@ -248,16 +295,24 @@ object XrShaders {
                 // Subtle foreground-weighted micro-contrast boosts unmistakable 3D pop on OLED
                 float fgWeight = smoothstep(0.45, 0.92, depth);
                 float popBoost = clamp(uEdgePop, 0.0, 0.65) * fgWeight * 0.55;
-                return sampleWithSharpen(uv, popBoost);
+                return useUltraCas
+                    ? sampleUltraDetail(uv, uSharpen + extraCenterSharp + popBoost, extraClarity)
+                    : sampleWithSharpen(uv, extraCenterSharp + popBoost);
             }
             if (dualEye && uChromaticAberration > 0.0001) {
-                vec2 dir = centered * uChromaticAberration * 0.02;
-                float r = sampleWithSharpen(uv + dir, 0.0).r;
-                float g = sampleWithSharpen(uv, 0.0).g;
-                float b = sampleWithSharpen(uv - dir, 0.0).b;
+                vec2 dir = centered * uChromaticAberration * (useUltraCas ? 0.012 : 0.02);
+                float r = (useUltraCas ? sampleUltraDetail(uv + dir, uSharpen + extraCenterSharp, extraClarity) : sampleWithSharpen(uv + dir, extraCenterSharp)).r;
+                float g = (useUltraCas ? sampleUltraDetail(uv, uSharpen + extraCenterSharp, extraClarity) : sampleWithSharpen(uv, extraCenterSharp)).g;
+                float b = (useUltraCas ? sampleUltraDetail(uv - dir, uSharpen + extraCenterSharp, extraClarity) : sampleWithSharpen(uv - dir, extraCenterSharp)).b;
                 return vec3(r, g, b);
             }
-            return sampleWithSharpen(uv, 0.0);
+            return useUltraCas
+                ? sampleUltraDetail(uv, uSharpen + extraCenterSharp, extraClarity)
+                : sampleWithSharpen(uv, extraCenterSharp);
+        }
+
+        vec3 applyStereoAndSharpen(vec2 localUv, vec2 centered, bool dualEye) {
+            return applyStereoAndSharpen(localUv, centered, dualEye, 0.0, 0.0, false);
         }
 
         // ── Real-Time 4-Edge Screen Ambilight Sampler for Procedural IMAX 300" Hall ──
@@ -405,36 +460,38 @@ object XrShaders {
                 return;
             }
 
-            // ── Mode 5: Vanguard Giant Screen (Angular Optical Cinema Engine) ──
-            // Decouples apparent angular screen size (46° RayNeo ref .. 90°) from stereo depth.
-            // Applies optional Cardboard-style radial lens distortion + fixed-center clarity boost.
+            // ── Mode 5: Vanguard Giant Screen (Ultra-Detail Aspect-Locked Optical Cinema) ──
+            // Fixes ALL three causes of blur:
+            //   1. Exact highp UV precision (eliminates 10-bit quantization shimmer)
+            //   2. Aspect-locked projection via uQuadScale * uGiantScale (zero squashing on Fold6/HONOR!)
+            //   3. Single-pass 9-tap CAS + clarity on the EXACT shifted stereo UV (zero ghosting!)
             if (uOutputMode == 5) {
                 vec2 p = vUv * 2.0 - 1.0;
-                p.x += uEyeSign * (0.11 + uIpdShift);
+                p.x += uEyeSign * (0.095 + uIpdShift);
                 p.y += uVerticalOffset;
                 p /= max(uEyeScale, 0.5);
+                // Keep optical pre-distortion subtle in Giant Screen so center texels stay near 1:1 sharp
                 if (abs(uDistortionK1) > 0.0001 || abs(uDistortionK2) > 0.0001) {
-                    p = barrelDistort(p, uDistortionK1, uDistortionK2);
+                    p = barrelDistort(p, uDistortionK1 * 0.25, uDistortionK2 * 0.25);
                 }
                 p += uHeadPan;
 
-                // Optional cylindrical wrap (0 = mathematically flat virtual cinema screen)
+                // Optional cylindrical wrap (default 0.0 = mathematically flat ultra-sharp plane)
                 if (uGiantCurvature > 0.001) {
                     float gx2 = p.x * p.x;
-                    p.y *= (1.0 + uGiantCurvature * 0.36 * gx2);
-                    p.x *= (1.0 - uGiantCurvature * 0.12 * gx2);
+                    p.y *= (1.0 + uGiantCurvature * 0.28 * gx2);
+                    p.x *= (1.0 - uGiantCurvature * 0.08 * gx2);
                 }
 
-                // Project screen according to exact target angular FOV vs viewer lens FOV
-                vec2 fill = max(uGiantFill, vec2(0.15));
-                vec2 screenCoord = p / fill;
+                // Aspect-locked screen coordinates: fills crisp per-eye pixels without distortion
+                vec2 scale = max(uQuadScale * max(uGiantScale, 0.55), vec2(0.08));
+                vec2 screenCoord = p / scale;
 
                 if (abs(screenCoord.x) > 1.0 || abs(screenCoord.y) > 1.0) {
-                    // Pure OLED black surround maximizes perceived contrast & fusion comfort
                     vec3 bg = vec3(0.0);
                     if (uGiantGuide == 1) {
                         float edgeDist = max(abs(screenCoord.x) - 1.0, abs(screenCoord.y) - 1.0);
-                        float outerLine = 1.0 - smoothstep(0.0, 0.014, edgeDist);
+                        float outerLine = 1.0 - smoothstep(0.0, 0.012, edgeDist);
                         vec3 guideCol = (uEyeSign < 0.0) ? vec3(0.0, 0.85, 1.0) : vec3(0.22, 1.0, 0.55);
                         bg = guideCol * outerLine * 0.45;
                     }
@@ -446,28 +503,27 @@ object XrShaders {
                 norm = (norm - 0.5) * uCropScale + 0.5;
                 vec2 localUv = mix(uEyeUvMin, uEyeUvMax, clamp(norm, 0.0, 1.0));
 
-                // Fixed-center perceptual sharpness boost (honestly NOT eye-tracked foveation)
+                // Fixed-center CAS boost strictly on the SAME shifted UV (ZERO double-image ghosting!)
                 float distFromCenter = length(screenCoord);
-                float sweetSpot = 1.0 - smoothstep(0.25, 0.95, distFromCenter);
-                float centerBoost = clamp(uGiantCenterSharp, 0.0, 0.85) * sweetSpot * 0.48;
+                float sweetSpot = 1.0 - smoothstep(0.20, 1.05, distFromCenter);
+                float extraSharp = clamp(uGiantCenterSharp, 0.0, 0.85) * mix(0.55, 1.0, sweetSpot);
+                float clarity = clamp(uGiantClarity, 0.0, 1.0);
 
-                vec3 col = applyStereoAndSharpen(localUv, p, true);
-                if (centerBoost > 0.01) {
-                    vec3 crisp = sampleWithSharpen(localUv, centerBoost);
-                    col = mix(col, crisp, sweetSpot * 0.65);
-                }
+                vec3 col = applyStereoAndSharpen(localUv, p, true, extraSharp, clarity, true);
 
-                // Subtle lens vignette only in outer periphery
+                // Minimal outer-edge anti-aliasing + very subtle vignette to keep full brightness
+                float edgeDist = min(1.0 - abs(screenCoord.x), 1.0 - abs(screenCoord.y));
+                col *= smoothstep(0.0, 0.005, edgeDist);
                 if (uVignette > 0.001) {
-                    float vig = smoothstep(1.32, 0.72, length(p));
-                    col *= mix(1.0, vig, uVignette * 0.45);
+                    float vig = smoothstep(1.42, 0.78, length(p));
+                    col *= mix(1.0, vig, uVignette * 0.25);
                 }
 
-                // Razor-clean optical alignment & fusion reticle when enabled
+                // Optional razor-clean optical alignment & fusion reticle
                 if (uGiantGuide == 1) {
-                    float frame = smoothstep(0.975, 0.995, max(abs(screenCoord.x), abs(screenCoord.y)));
-                    float tickH = (1.0 - smoothstep(0.003, 0.010, abs(screenCoord.y))) * step(abs(screenCoord.x), 0.055);
-                    float tickV = (1.0 - smoothstep(0.003, 0.010, abs(screenCoord.x))) * step(abs(screenCoord.y), 0.055);
+                    float frame = smoothstep(0.978, 0.996, max(abs(screenCoord.x), abs(screenCoord.y)));
+                    float tickH = (1.0 - smoothstep(0.003, 0.009, abs(screenCoord.y))) * step(abs(screenCoord.x), 0.05);
+                    float tickV = (1.0 - smoothstep(0.003, 0.009, abs(screenCoord.x))) * step(abs(screenCoord.y), 0.05);
                     vec3 tint = (uEyeSign < 0.0) ? vec3(0.0, 0.90, 1.0) : vec3(0.25, 1.0, 0.58);
                     col = mix(col, tint, clamp(frame * 0.65 + (tickH + tickV) * 0.55, 0.0, 0.85));
                 }

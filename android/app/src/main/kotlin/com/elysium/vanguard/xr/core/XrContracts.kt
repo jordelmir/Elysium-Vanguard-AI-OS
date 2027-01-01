@@ -147,13 +147,14 @@ enum class XrAngularFovPreset(
  */
 @Serializable
 data class XrGiantScreenConfig(
-    val fovPreset: XrAngularFovPreset = XrAngularFovPreset.RAYNEO_46,
-    val customDiagonalFovDeg: Float = 46.1f,
+    val fovPreset: XrAngularFovPreset = XrAngularFovPreset.CINEMA_WIDE_60,
+    val customDiagonalFovDeg: Float = 60.0f,
     val virtualDistanceMeters: Float = 6.0f,
     val viewerFovHorizontalDeg: Float = 85f,
     val viewerFovVerticalDeg: Float = 56f,
-    val screenCurvature: Float = 0.06f,
-    val centralSharpnessBoost: Float = 0.25f,
+    val screenCurvature: Float = 0.0f,
+    val centralSharpnessBoost: Float = 0.65f,
+    val detailClarity: Float = 0.55f,
     val dualEyeSbs: Boolean = true,
     val showOpticalGuide: Boolean = false,
 )

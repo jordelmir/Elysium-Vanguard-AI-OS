@@ -150,4 +150,15 @@ class XrGiantScreenMathTest {
         val expectedRatio = g90.horizontalFovDeg / 85f / (g90.verticalFovDeg / 56f)
         assertEquals(expectedRatio, fx / fy, 0.01f)
     }
+
+    @Test
+    fun `aspect-locked giant scale keeps 46 deg crisp and scales monotonically`() {
+        val s46 = XrGiantScreenMath.computeAspectLockedGiantScale(46.1f)
+        val s60 = XrGiantScreenMath.computeAspectLockedGiantScale(60f)
+        val s75 = XrGiantScreenMath.computeAspectLockedGiantScale(75f)
+        val s90 = XrGiantScreenMath.computeAspectLockedGiantScale(90f)
+        assertTrue("46° scale ($s46) must stay >= 0.80 to prevent blurry postage-stamp video", s46 >= 0.80f)
+        assertTrue(s46 < s60 && s60 < s75 && s75 < s90)
+        assertTrue(s90 <= 1.18f)
+    }
 }
