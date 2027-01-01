@@ -44,6 +44,7 @@ data class AiStateSnapshot(
     val timestamp: Long = System.currentTimeMillis(),
     val currentRoute: String = "unknown",
     val isDriverMode: Boolean = false,
+    val rideBookingAssistantStep: String = "IDLE",
     val activeRideId: String? = null,
     val activeRideStatus: String? = null,
     val activeRidePickup: String? = null,

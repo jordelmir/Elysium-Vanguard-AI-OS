@@ -12,15 +12,107 @@ support_migration="$repo_root/supabase/migrations/20260730060000_ride_support_ca
 tenant_migration="$repo_root/supabase/migrations/20260730070000_ride_tenant_boundary.sql"
 usage_roles_migration="$repo_root/supabase/migrations/20260816010000_authenticated_usage_roles.sql"
 schema_drift_migration="$repo_root/supabase/migrations/20260829020000_ride_legacy_schema_drift_hardening.sql"
+rides_v4_migration="$repo_root/supabase/migrations/20261114100000_ride_floor_900_and_live_viewers.sql"
 
 if [[ ! -f "$migration" || ! -f "$ledger_migration" ||
       ! -f "$command_migration" || ! -f "$flow_migration" ||
       ! -f "$enrollment_migration" || ! -f "$guardian_migration" ||
       ! -f "$support_migration" || ! -f "$tenant_migration" ||
-      ! -f "$usage_roles_migration" || ! -f "$schema_drift_migration" ]]; then
+      ! -f "$usage_roles_migration" || ! -f "$schema_drift_migration" ||
+      ! -f "$rides_v4_migration" ]]; then
   echo "ride migration contract: FAIL (migration missing)" >&2
   exit 1
 fi
+
+rg -Fq "'CR_GAM', 'STD_RIDE', 4, 'CRC'," "$rides_v4_migration" &&
+rg -q "base_fare_minor, per_meter_numerator, per_meter_denominator" "$rides_v4_migration" &&
+rg -q "minimum_fare_minor, booking_fee_minor, cancellation_fee_minor" "$rides_v4_migration" &&
+rg -q "metered_minimum_fare_minor" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (CRC v4 fare floor and rate card missing)" >&2
+  exit 1
+}
+rg -q "v_raw_fare := v_base_fare \+ v_dist_fare \+ v_time_fare" "$rides_v4_migration" &&
+rg -q "v_expected_fare := greatest\(v_raw_fare, v_policy\.metered_minimum_fare_minor\)" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (metered fare must total from zero before applying floor)" >&2
+  exit 1
+}
+rg -q "v_raw_fare < 1000" "$rides_v4_migration" &&
+rg -q "p_fare_rate_card_version in \(2, 3\)" "$rides_v4_migration" &&
+rg -q "p_offered_fare_minor = greatest\(v_raw_fare, 1000\)" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (legacy v2/v3 clients must retain their ₡1,000 quote during migration)" >&2
+  exit 1
+}
+rg -q "create or replace function public\\.ride_create_request_v3" "$rides_v4_migration" &&
+rg -q "p_fare_rate_card_version in \\(2, 3, 4\\) then 4" "$rides_v4_migration" &&
+rg -q "p_fare_rate_card_version = 1" "$rides_v4_migration" &&
+rg -q "p_fare_mode = 'OPEN_BID' then 4" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (legacy Android rate-card clients are not routed to v4 authority)" >&2
+  exit 1
+}
+rg -q "create or replace function public\\.ride_enforce_open_bid_offer_floor_v1" "$rides_v4_migration" &&
+rg -q "before insert or update of request_id, currency, fare_minor, state" "$rides_v4_migration" &&
+rg -q "RIDE_OFFER_BELOW_MINIMUM" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (driver offer floor is not enforced server-side)" >&2
+  exit 1
+}
+rg -q "coalesce\\(v_fare_mode, 'OPEN_BID'\\) <> 'OPEN_BID'" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (legacy NULL fare modes must retain the OPEN_BID floor)" >&2
+  exit 1
+}
+rg -q "create table if not exists public\.ride_request_live_viewers" "$rides_v4_migration" &&
+rg -q "primary key \(request_id, driver_id\)" "$rides_v4_migration" &&
+rg -q "alter table public\.ride_request_live_viewers enable row level security" "$rides_v4_migration" &&
+rg -q "function public\.ride_touch_request_viewer_v1" "$rides_v4_migration" &&
+rg -q "function public\.ride_count_active_request_viewers_v1" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (private active-viewer lease contract missing)" >&2
+  exit 1
+}
+rg -q "ride_dispatch_publish_v1\(p_request_id, 1::smallint, 3000, 600\)" "$rides_v4_migration" &&
+rg -q "public.ride_request_exposures exposure" "$rides_v4_migration" &&
+rg -q "exposure.expired_at is null" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (viewer leases must require an active server dispatch exposure)" >&2
+  exit 1
+}
+rg -q "grant execute on function public\.ride_count_active_request_viewers_v1\(uuid\) to authenticated" "$rides_v4_migration" || {
+  echo "ride migration contract: FAIL (authenticated passenger viewer-count RPC missing)" >&2
+  exit 1
+}
+
+request_hash_block="$(sed -n '/v_request_hash := public\.ride_command_hash(jsonb_build_object(/,/v_replay := public\.ride_command_replay/p' "$rides_v4_migration")"
+required_hash_pairs=(
+  "'command', 'CREATE_REQUEST_V4'"
+  "'trip_id', p_request_id"
+  "'display_name', p_display_name"
+  "'country_code', p_country_code"
+  "'pickup_latitude', p_pickup_latitude"
+  "'pickup_longitude', p_pickup_longitude"
+  "'pickup_address', p_pickup_address"
+  "'destination_latitude', p_destination_latitude"
+  "'destination_longitude', p_destination_longitude"
+  "'destination_address', p_destination_address"
+  "'offered_fare_minor', p_offered_fare_minor"
+  "'canonical_fare_minor', v_expected_fare"
+  "'currency', p_currency"
+  "'payment_method', p_payment_method"
+  "'fare_mode', p_fare_mode"
+  "'distance_rate_minor_per_km', p_distance_rate_minor_per_km"
+  "'time_rate_minor_per_minute', p_time_rate_minor_per_minute"
+  "'estimated_distance_meters', p_estimated_distance_meters"
+  "'estimated_duration_seconds', p_estimated_duration_seconds"
+  "'requested_fare_rate_card_version', p_fare_rate_card_version"
+  "'fare_rate_card_version', v_policy.version"
+  "'allows_in_trip_stops', p_allows_in_trip_stops"
+  "'stops', coalesce(p_stops, '[]'::jsonb)"
+  "'preferences', coalesce(p_preferences, '{}'::jsonb)"
+  "'market_id', coalesce(p_market_id, 'CR_GAM')"
+  "'service_category_id', coalesce(p_service_category_id, 'STD_RIDE')"
+)
+for hash_pair in "${required_hash_pairs[@]}"; do
+  if ! grep -Fq "$hash_pair" <<<"$request_hash_block"; then
+    echo "ride migration contract: FAIL (request idempotency hash omits $hash_pair)" >&2
+    exit 1
+  fi
+done
 
 rg -q "create table if not exists public\.ride_trip_feedback" "$schema_drift_migration" || {
   echo "ride migration contract: FAIL (durable trip feedback missing)" >&2

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.*
 import com.elysium369.meet.ride.domain.RidePassengerPreferences
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,7 +90,7 @@ fun RideIncomingDispatchOverlay(
     val distanceText = remember(driverLat, driverLng, ride.pickupLatitude, ride.pickupLongitude) {
         if (driverLat != null && driverLng != null) {
             val distKm = calculateDistance(driverLat, driverLng, ride.pickupLatitude, ride.pickupLongitude)
-            String.format(Locale.US, "%.1f km al cliente (~%d min)", distKm, (distKm * 2.5).toInt().coerceAtLeast(2))
+            String.format(Locale.US, "%.1f km en línea recta al punto de recogida", distKm)
         } else {
             "Cliente en punto de recogida"
         }
@@ -114,6 +115,14 @@ fun RideIncomingDispatchOverlay(
         RidePassengerPreferences.fromJson(ride.fareBreakdownJson)
     }
     val isMetered = ride.fareMode == "METERED_TIME_DISTANCE"
+    val passengerFareMinor = RideFarePresentation.storedFareMinor(
+        ride.priceOfferMinor,
+        ride.priceOffer,
+        ride.currency,
+    )
+    val passengerFareText = passengerFareMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) }
+        ?: "Importe no disponible"
+    val driverEarnings = passengerFareMinor?.let { RideFarePresentation.estimateDriverEarnings(it, ride.currency) }
 
     AnimatedVisibility(
         visible = !isDismissed && secondsRemaining > 0,
@@ -341,13 +350,13 @@ fun RideIncomingDispatchOverlay(
                 ) {
                     Column {
                         Text(
-                            "TARIFA DEL PASAJERO",
+                            if (isMetered) "TIEMPO + DISTANCIA · ESTIMADO" else "OFERTA DEL PASAJERO · PON TU PRECIO",
                             color = MeetColors.textSecondary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "₡ ${ride.priceOffer.toInt()}",
+                            passengerFareText,
                             color = Color(0xFFFFD700),
                             fontSize = 22.sp,
                             fontWeight = FontWeight.Black
@@ -372,6 +381,33 @@ fun RideIncomingDispatchOverlay(
                                 color = MeetColors.neonGreen,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Black
+                            )
+                        }
+                    }
+                }
+
+                driverEarnings?.let { estimate ->
+                    Surface(
+                        color = MeetColors.neonGreen.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Ingreso estimado tras comisión", color = MeetColors.neonGreen, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                Text(RideFarePresentation.formatMinor(estimate.netAfterPlatformCommissionMinor, ride.currency), color = MeetColors.neonGreen, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                            }
+                            Text(
+                                "Bruto ${RideFarePresentation.formatMinor(estimate.grossMinor, ride.currency)} · comisión estimada ${RideFarePresentation.formatMinor(estimate.platformCommissionMinor, ride.currency)} (5%). Antes de gastos del vehículo.",
+                                color = MeetColors.textSecondary,
+                                fontSize = 9.sp,
+                                lineHeight = 12.sp,
+                            )
+                            if (isMetered) Text(
+                                "Estimación provisional; el servidor define la liquidación al completar el viaje.",
+                                color = MeetColors.textMuted,
+                                fontSize = 9.sp,
                             )
                         }
                     }
@@ -445,7 +481,7 @@ fun RideIncomingDispatchOverlay(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Secondary Counter-Offer Button (+500 CRC)
+                    // Time+distance requests open the quote breakdown; only open bids can be countered.
                     OutlinedButton(
                         onClick = {
                             isDismissed = true
@@ -462,7 +498,7 @@ fun RideIncomingDispatchOverlay(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                     ) {
                         Text(
-                            "CONTRAOFERTA ⚡",
+                            if (isMetered) "VER DESGLOSE" else "CONTRAOFERTAR ⚡",
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp
                         )
@@ -503,7 +539,7 @@ fun RideIncomingDispatchOverlay(
                             )
                         } else {
                             Text(
-                                "ACEPTAR VIAJE (₡${ride.priceOffer.toInt()}) 🚕",
+                                if (isMetered) "ACEPTAR SERVICIO · $passengerFareText ESTIMADOS" else "ACEPTAR OFERTA · $passengerFareText",
                                 fontWeight = FontWeight.Black,
                                 fontSize = 11.sp
                             )

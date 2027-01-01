@@ -32,15 +32,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.navigation.NavController
-import com.elysium369.meet.core.money.Money
+import com.elysium369.meet.ride.dispatch.RideExposureTracker
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ride.domain.RideFareMode
 import com.elysium369.meet.ride.domain.RideState
+import com.elysium369.meet.ride.domain.RideVerificationPolicy
 import com.elysium369.meet.ride.payment.RidePaymentMethod
 import com.elysium369.meet.ui.ObdViewModel
 import com.elysium369.meet.ui.theme.MeetColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 /**
  * DriverAppScreen — Driver Cockpit and Dispatch Experience (Item 2).
@@ -56,37 +62,68 @@ fun DriverAppScreen(
     val context = LocalContext.current
 
     val isOnline by viewModel.rideDriverMode.collectAsState()
+    val driverVerification by viewModel.driverVerification.collectAsState()
     var activeRide by remember { mutableStateOf<ActiveDriverRide?>(null) }
     var showEarnings by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showSafetyCenter by remember { mutableStateOf(false) }
 
     val openRequests by viewModel.openRideRequests.collectAsState(initial = emptyList())
+    val rideClaimUiState by viewModel.rideClaimUiState.collectAsState()
     val allRequests by viewModel.rideRequests.collectAsState(initial = emptyList())
     val currentDriverId = viewModel.driverVerification.value?.driverId ?: viewModel.currentRideActorId
 
-    val completedRides = remember(allRequests, currentDriverId) {
-        allRequests.filter { it.assignedDriverId == currentDriverId && (it.status == "COMPLETED" || it.serverState == "COMPLETED") }
+    val todayRange = remember {
+        val start = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val end = start.clone() as Calendar
+        end.add(Calendar.DAY_OF_YEAR, 1)
+        start.timeInMillis until end.timeInMillis
     }
-    // Settlement truth: finalPriceMinor is the server-authoritative post-metering fare.
-    // priceOfferMinor is only the pre-trip bid and must NOT be presented as net earnings.
-    val todayGrossEarnings = remember(completedRides) {
-        completedRides.sumOf { it.finalPriceMinor ?: it.priceOfferMinor }
+    val settledRidesToday = remember(allRequests, currentDriverId, todayRange) {
+        allRequests.filter { ride ->
+            val completedAt = ride.completedAt
+            ride.assignedDriverId == currentDriverId &&
+                ride.serverState == "COMPLETED" &&
+                ride.serverVersion > 0L &&
+                ride.finalPriceMinor != null && ride.finalPriceMinor > 0L &&
+                completedAt != null && completedAt in todayRange
+        }
     }
-    val todayTips = remember(completedRides) {
-        completedRides.sumOf { it.tipAmountMinor ?: 0L }
+    val serverCompletedRides = remember(allRequests, currentDriverId) {
+        allRequests.filter {
+            it.assignedDriverId == currentDriverId && it.serverState == "COMPLETED" && it.serverVersion > 0L
+        }
     }
-    // Net driver payout after authoritative platform commission (500 bps = 5.0%)
-    val todayCommission = remember(todayGrossEarnings) {
-        (todayGrossEarnings * 500L) / 10000L
+    val settledRidesByCurrency = remember(settledRidesToday) {
+        settledRidesToday.groupBy { it.currency.uppercase() }
     }
-    val todayNetEarnings = remember(todayGrossEarnings, todayCommission, todayTips) {
-        todayGrossEarnings - todayCommission + todayTips
+    val todayNetByCurrency = remember(settledRidesByCurrency) {
+        settledRidesByCurrency.mapValues { (currency, rides) ->
+            rides.sumOf { ride ->
+                val gross = ride.finalPriceMinor ?: 0L
+                val net = RideFarePresentation.estimateDriverEarnings(gross, currency)
+                    ?.netAfterPlatformCommissionMinor ?: 0L
+                net + (ride.tipAmountMinor ?: 0L)
+            }
+        }
     }
-    val dominantCurrency = remember(completedRides) {
-        completedRides.firstOrNull()?.currency ?: "CRC"
+    val todayCommissionByCurrency = remember(settledRidesByCurrency) {
+        settledRidesByCurrency.mapValues { (currency, rides) ->
+            rides.sumOf { ride ->
+                RideFarePresentation.estimateDriverEarnings(ride.finalPriceMinor ?: 0L, currency)
+                    ?.platformCommissionMinor ?: 0L
+            }
+        }
     }
-    val tripsToday = completedRides.size
+    val todayTipsByCurrency = remember(settledRidesByCurrency) {
+        settledRidesByCurrency.mapValues { (_, rides) -> rides.sumOf { it.tipAmountMinor ?: 0L } }
+    }
+    val tripsToday = settledRidesToday.size
 
     // Observe actual server-assigned ride for this driver
     val assignedRide = remember(allRequests, currentDriverId) {
@@ -115,7 +152,11 @@ fun DriverAppScreen(
 
     val incomingRequests = remember(openRequests, isOnline) {
         if (!isOnline) emptyList()
-        else openRequests.filter { it.assignedDriverId == null }.map { req ->
+        else openRequests.filter {
+            it.assignedDriverId == null &&
+                it.serverVersion > 0L &&
+                it.serverState in setOf("SEARCHING", "OFFERED")
+        }.map { req ->
             IncomingRideRequest(
                 rideId = req.requestId,
                 passenger = PassengerInfo(
@@ -141,6 +182,45 @@ fun DriverAppScreen(
     var dismissedRequestId by remember { mutableStateOf<String?>(null) }
     var pendingOfferSubmittedId by remember { mutableStateOf<String?>(null) }
     val activeRideRequest = incomingRequests.firstOrNull { it.rideId != dismissedRequestId }
+    var incomingRequestCardVisible by remember(activeRideRequest?.rideId) { mutableStateOf(false) }
+    val exposureTracker = remember(viewModel) { RideExposureTracker() }
+
+    LaunchedEffect(
+        activeRideRequest?.rideId,
+        isOnline,
+        currentDriverId,
+        driverVerification?.status,
+        incomingRequestCardVisible,
+    ) {
+        val requestId = activeRideRequest?.rideId ?: return@LaunchedEffect
+        val mayCountAsViewer = isOnline &&
+            currentDriverId.isNotBlank() &&
+            RideVerificationPolicy.grantsAccess(driverVerification?.status) &&
+            incomingRequestCardVisible
+        if (!mayCountAsViewer) return@LaunchedEffect
+
+        var leaseSent = false
+        try {
+            exposureTracker.onRequestVisible(requestId, System.currentTimeMillis())
+            kotlinx.coroutines.delay(RideExposureTracker.VISIBILITY_DURATION_MS)
+            while (true) {
+                val now = System.currentTimeMillis()
+                if (exposureTracker.onRequestVisible(requestId, now)) {
+                    val sent = viewModel.heartbeatRideRequestViewer(requestId)
+                    exposureTracker.markHeartbeatAttempted(requestId, now)
+                    if (sent) {
+                        leaseSent = true
+                    }
+                    kotlinx.coroutines.delay(RideExposureTracker.HEARTBEAT_INTERVAL_MS)
+                } else {
+                    kotlinx.coroutines.delay(250L)
+                }
+            }
+        } finally {
+            exposureTracker.onRequestHidden(requestId)
+            if (leaseSent) viewModel.stopRideRequestViewer(requestId)
+        }
+    }
 
     val effectiveActiveRide = assignedRide ?: activeRide
 
@@ -149,43 +229,50 @@ fun DriverAppScreen(
     }
 
     val acceptRide = { request: IncomingRideRequest ->
-        val driver = viewModel.driverVerification.value
-        val dId = driver?.driverId ?: viewModel.currentRideActorId
-        val dName = driver?.fullName?.takeIf { it.isNotBlank() }
-        val dPhone = driver?.phone?.takeIf { it.isNotBlank() }
-        val veh = driver?.vehicleModel ?: viewModel.selectedVehicle.value?.let { "${it.make} ${it.model}" }
-        val gps = viewModel.currentGpsLocation.value
+        if (request.fareMode == RideFareMode.METERED_TIME_DISTANCE) {
+            viewModel.claimRideFirstCome(request.rideId)
+        } else {
+            val driver = viewModel.driverVerification.value
+            val dId = driver?.driverId ?: viewModel.currentRideActorId
+            val dName = driver?.fullName?.takeIf { it.isNotBlank() }
+            val dPhone = driver?.phone?.takeIf { it.isNotBlank() }
+            val veh = driver?.vehicleModel ?: viewModel.selectedVehicle.value?.let { "${it.make} ${it.model}" }
+            val gps = viewModel.currentGpsLocation.value
+            val offerMajor = RideFarePresentation.majorUnitsFromMinor(request.fare, request.currency)
 
-        if (dName != null && dPhone != null && veh != null && gps != null && gps.latitude != 0.0 && gps.longitude != 0.0) {
-            val dLat = Math.toRadians(request.pickup.latitude - gps.latitude)
-            val dLng = Math.toRadians(request.pickup.longitude - gps.longitude)
-            val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            if (dName != null && dPhone != null && veh != null && offerMajor != null &&
+                gps != null && gps.latitude != 0.0 && gps.longitude != 0.0
+            ) {
+                val dLat = Math.toRadians(request.pickup.latitude - gps.latitude)
+                val dLng = Math.toRadians(request.pickup.longitude - gps.longitude)
+                val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
                     Math.cos(Math.toRadians(gps.latitude)) * Math.cos(Math.toRadians(request.pickup.latitude)) *
                     Math.sin(dLng / 2) * Math.sin(dLng / 2)
-            val c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
-            val distKm = 6371.0 * c
-            val estArrival = Math.max(1, (distKm / 30.0 * 60).toInt())
+                val c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+                val distKm = 6371.0 * c
+                val estArrival = Math.max(1, (distKm / 30.0 * 60).toInt())
 
-            val ratedTrips = completedRides.mapNotNull { it.driverRating }
-            val avgRating = if (ratedTrips.isNotEmpty()) ratedTrips.average() else 0.0
-            val totalTrips = completedRides.size
+                val ratedTrips = serverCompletedRides.mapNotNull { it.driverRating }
+                val avgRating = if (ratedTrips.isNotEmpty()) ratedTrips.average() else 0.0
+                val totalTrips = serverCompletedRides.size
 
-            viewModel.makeRideOffer(
-                requestId = request.rideId,
-                driverId = dId,
-                driverName = dName,
-                driverPhone = dPhone,
-                driverRating = avgRating,
-                driverTotalTrips = totalTrips,
-                vehicleDesc = veh,
-                counterPrice = request.fare.toDouble(),
-                currency = request.currency,
-                estArrivalMin = estArrival,
-                driverLat = gps.latitude,
-                driverLng = gps.longitude,
-                message = "Oferta de viaje enviada"
-            )
-            pendingOfferSubmittedId = request.rideId
+                viewModel.makeRideOffer(
+                    requestId = request.rideId,
+                    driverId = dId,
+                    driverName = dName,
+                    driverPhone = dPhone,
+                    driverRating = avgRating,
+                    driverTotalTrips = totalTrips,
+                    vehicleDesc = veh,
+                    counterPrice = offerMajor,
+                    currency = request.currency,
+                    estArrivalMin = estArrival,
+                    driverLat = gps.latitude,
+                    driverLng = gps.longitude,
+                    message = "Oferta de viaje enviada"
+                )
+                pendingOfferSubmittedId = request.rideId
+            }
         }
     }
 
@@ -301,7 +388,23 @@ fun DriverAppScreen(
                 // Incoming Ride Request Card
                 activeRideRequest?.let { req ->
                     Card(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { coordinates ->
+                                val bounds = coordinates.boundsInRoot()
+                                val rootSize = coordinates.findRootCoordinates().size
+                                val visibleWidth = (minOf(bounds.right, rootSize.width.toFloat()) -
+                                    maxOf(bounds.left, 0f)).coerceAtLeast(0f)
+                                val visibleHeight = (minOf(bounds.bottom, rootSize.height.toFloat()) -
+                                    maxOf(bounds.top, 0f)).coerceAtLeast(0f)
+                                val visibleFraction = if (bounds.width > 0f && bounds.height > 0f) {
+                                    visibleWidth * visibleHeight / (bounds.width * bounds.height)
+                                } else 0f
+                                val isVisible = visibleFraction >= RideExposureTracker.VISIBILITY_THRESHOLD_PERCENT / 100f
+                                if (incomingRequestCardVisible != isVisible) {
+                                    incomingRequestCardVisible = isVisible
+                                }
+                            },
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(containerColor = MeetColors.cardBackground),
                         border = BorderStroke(2.dp, MeetColors.neonGreen)
@@ -329,7 +432,7 @@ fun DriverAppScreen(
                                     }
                                 }
                                 Text(
-                                    runCatching { Money.of(req.fare, req.currency).formatted() }.getOrDefault("—"),
+                                    RideFarePresentation.formatMinor(req.fare, req.currency),
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Black,
                                     color = MeetColors.neonGreen
@@ -358,7 +461,11 @@ fun DriverAppScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = MeetColors.neonGreen, contentColor = Color.Black)
                                 ) {
-                                    Text("ENVIAR OFERTA", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        if (req.fareMode == RideFareMode.METERED_TIME_DISTANCE) "ACEPTAR VIAJE"
+                                        else "ENVIAR OFERTA",
+                                        fontWeight = FontWeight.Bold,
+                                    )
                                 }
                             }
                         }
@@ -376,6 +483,41 @@ fun DriverAppScreen(
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("Oferta Enviada", style = MaterialTheme.typography.labelMedium, color = MeetColors.electricBlue, fontWeight = FontWeight.Bold)
                             Text("Esperando que el pasajero confirme la asignación...", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                        }
+                    }
+                }
+
+                val pendingClaim = rideClaimUiState as? ObdViewModel.RideClaimUiState.Pending
+                if (pendingClaim != null &&
+                    pendingClaim.requestId == activeRideRequest?.rideId &&
+                    effectiveActiveRide == null
+                ) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MeetColors.cardBackground),
+                        border = BorderStroke(1.dp, MeetColors.electricBlue),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Aceptación enviada", style = MaterialTheme.typography.labelMedium, color = MeetColors.electricBlue, fontWeight = FontWeight.Bold)
+                            Text("Esperando confirmación del servidor.", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                        }
+                    }
+                }
+                val rejectedClaim = rideClaimUiState as? ObdViewModel.RideClaimUiState.Rejected
+                if (rejectedClaim != null &&
+                    rejectedClaim.requestId == activeRideRequest?.rideId &&
+                    effectiveActiveRide == null
+                ) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MeetColors.cardBackground),
+                        border = BorderStroke(1.dp, MeetColors.warning),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("No se pudo aceptar todavía", style = MaterialTheme.typography.labelMedium, color = MeetColors.warning, fontWeight = FontWeight.Bold)
+                            Text(rejectedClaim.message, style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
                         }
                     }
                 }
@@ -433,19 +575,24 @@ fun DriverAppScreen(
                     border = BorderStroke(1.dp, MeetColors.borderSubtle)
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Ganancias Netas de Hoy (Comisión 5%)", style = MaterialTheme.typography.labelMedium, color = MeetColors.textSecondary)
-                        Text(
-                            runCatching { Money.of(todayNetEarnings, dominantCurrency).formatted() }.getOrDefault("—"),
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MeetColors.neonGreen
-                        )
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("$tripsToday viajes completados hoy", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
-                            if (todayCommission > 0L) {
-                                Text("Comisión MEET: ${Money.of(todayCommission, dominantCurrency).formatted()}", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                        Text("Ganancias confirmadas hoy · neto estimado tras comisión", style = MaterialTheme.typography.labelMedium, color = MeetColors.textSecondary)
+                        if (todayNetByCurrency.isEmpty()) {
+                            Text("Sin liquidaciones confirmadas hoy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MeetColors.textMuted)
+                        } else {
+                            todayNetByCurrency.toSortedMap().forEach { (currency, amountMinor) ->
+                                Text(
+                                    RideFarePresentation.formatMinor(amountMinor, currency),
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MeetColors.neonGreen,
+                                )
                             }
                         }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("$tripsToday viajes con liquidación confirmada hoy", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                            Text("Comisión estimada: 5%", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                        }
+                        Text("Antes de combustible y otros costos del vehículo. CRC y USD se muestran por separado.", style = MaterialTheme.typography.bodySmall, color = MeetColors.textMuted)
                     }
                 }
 
@@ -455,11 +602,9 @@ fun DriverAppScreen(
             // Bottom Sheets
             if (showEarnings) {
                 DriverEarningsBottomSheet(
-                    todayEarnings = todayNetEarnings,
-                    // TODO(PR-4): Replace with real week/month settlement queries from backend.
-                    weekEarnings = todayNetEarnings,
-                    monthEarnings = todayNetEarnings,
-                    todayTips = todayTips,
+                    todayEarningsByCurrency = todayNetByCurrency,
+                    todayTipsByCurrency = todayTipsByCurrency,
+                    todayCommissionByCurrency = todayCommissionByCurrency,
                     tripsToday = tripsToday,
                     onDismiss = { showEarnings = false }
                 )

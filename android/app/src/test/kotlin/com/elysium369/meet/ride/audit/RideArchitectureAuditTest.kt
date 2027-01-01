@@ -176,10 +176,10 @@ class RideArchitectureAuditTest {
     @Test
     fun `Costa Rica fare engine produces correct amounts for zero distance`() {
         val quote = RideFareEngine.quoteCostaRica(distanceMeters = 0, durationSeconds = 0)
-        assertEquals(1_000L, quote.estimatedTotalMinor)
+        assertEquals(900L, quote.estimatedTotalMinor)
         assertEquals(RideFareMode.METERED_TIME_DISTANCE, quote.mode)
         assertEquals("CRC", quote.currency.name)
-        assertEquals(2L, quote.rateCardVersion)
+        assertEquals(4L, quote.rateCardVersion)
     }
 
     @Test
@@ -196,13 +196,13 @@ class RideArchitectureAuditTest {
 
     @Test
     fun `Costa Rica fare engine rounds up correctly`() {
-        // 1 meter, 1 second — tests ceil-divide rounding
+        // 1 meter, 1 second — raw fares are calculated from zero, then the minimum applies.
         val quote = RideFareEngine.quoteCostaRica(distanceMeters = 1, durationSeconds = 1)
         // Distance: ceil(1 * 300 / 1000) = ceil(0.3) = 1
         assertEquals(1L, quote.distanceFareMinor)
         // Time: ceil(1 * 60 / 60) = ceil(1) = 1
         assertEquals(1L, quote.timeFareMinor)
-        assertEquals(1_000L, quote.estimatedTotalMinor)
+        assertEquals(900L, quote.estimatedTotalMinor)
     }
 
     @Test
@@ -321,23 +321,24 @@ class RideArchitectureAuditTest {
     // ──────────────────────────────────────────────
 
     @Test
-    fun `CRC fare bid snaps to 300-step grid`() {
-        assertEquals(900.0, RideFareBidPolicy.normalize(1000.0, "CRC"), 0.01)
-        assertEquals(1200.0, RideFareBidPolicy.normalize(1100.0, "CRC"), 0.01)
-        assertEquals(30000.0, RideFareBidPolicy.normalize(50000.0, "CRC"), 0.01)
+    fun `CRC manual fare keeps passenger amount above the minimum`() {
+        assertEquals(1000.0, RideFareBidPolicy.normalize(1000.0, "CRC"), 0.01)
+        assertEquals(1100.0, RideFareBidPolicy.normalize(1100.0, "CRC"), 0.01)
+        assertEquals(50000.0, RideFareBidPolicy.normalize(50000.0, "CRC"), 0.01)
         assertEquals(900.0, RideFareBidPolicy.normalize(100.0, "CRC"), 0.01)
     }
 
     @Test
-    fun `USD fare bid snaps to 1-step grid`() {
-        assertEquals(5.0, RideFareBidPolicy.normalize(4.50, "USD"), 0.001)
-        assertEquals(10.0, RideFareBidPolicy.normalize(9.99, "USD"), 0.001)
+    fun `USD manual fare keeps passenger amount above the minimum`() {
+        assertEquals(4.50, RideFareBidPolicy.normalize(4.50, "USD"), 0.001)
+        assertEquals(9.99, RideFareBidPolicy.normalize(9.99, "USD"), 0.001)
+        assertEquals(1.80, RideFareBidPolicy.normalize(1.0, "USD"), 0.001)
     }
 
     @Test
-    fun `CRC fare bid respects minimum and maximum`() {
+    fun `CRC fare bid respects minimum without an artificial maximum`() {
         assertEquals(900.0, RideFareBidPolicy.normalize(0.0, "CRC"), 0.01)
-        assertEquals(30000.0, RideFareBidPolicy.normalize(100000.0, "CRC"), 0.01)
+        assertEquals(100000.0, RideFareBidPolicy.normalize(100000.0, "CRC"), 0.01)
     }
 
     // ──────────────────────────────────────────────

@@ -1,7 +1,6 @@
 package com.elysium369.meet.ride.work
 
 import android.content.Context
-import android.util.Log
 import androidx.hilt.work.HiltWorker
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -20,6 +19,7 @@ import com.elysium369.meet.ride.data.remote.RideDriverPilotEnrollment
 import com.elysium369.meet.ride.data.remote.PlatformTrustCenterGateway
 import com.elysium369.meet.ride.data.remote.ServiceVerificationSubmission
 import com.elysium369.meet.ride.data.remote.TrustEvidenceFile
+import com.elysium369.meet.ride.observability.RideObservability
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import io.github.jan.supabase.gotrue.auth
@@ -80,6 +80,11 @@ class RideDriverEnrollmentWorker @AssistedInject constructor(
                         enrollmentPrefs.edit()
                             .putString("evidence_upload_status", "UPLOADED")
                             .apply()
+                        RideObservability.event(
+                            "ride_driver_enrollment_upload",
+                            outcome = "SUCCEEDED",
+                            detail = "review_submitted",
+                        )
                         Result.success(
                             workDataOf(
                                 "vehicle_id" to result.vehicleId,
@@ -89,16 +94,18 @@ class RideDriverEnrollmentWorker @AssistedInject constructor(
                             ),
                         )
                     },
-                    onFailure = { error ->
-                        Log.w(
-                            "RideDriverEnrollment",
-                            "Evidence upload failed (attempt ${runAttemptCount + 1}/$MAX_ATTEMPTS)",
-                            error,
+                    onFailure = {
+                        val retry = runAttemptCount < MAX_ATTEMPTS
+                        RideObservability.event(
+                            "ride_driver_enrollment_upload",
+                            outcome = if (retry) "PENDING" else "FAILED",
+                            count = runAttemptCount + 1,
+                            detail = if (retry) "retry_scheduled" else "evidence_upload_failed",
                         )
                         enrollmentPrefs.edit()
-                            .putString("evidence_upload_status", "FAILED: ${error.message?.take(200)}")
+                            .putString("evidence_upload_status", if (retry) "FAILED_RETRYABLE" else "FAILED_PERMANENT")
                             .apply()
-                        if (runAttemptCount < MAX_ATTEMPTS) Result.retry()
+                        if (retry) Result.retry()
                         else {
                             enrollmentPrefs.edit()
                                 .putString("evidence_upload_status", "FAILED_PERMANENT")

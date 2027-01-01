@@ -9,6 +9,7 @@ import com.elysium369.meet.ride.data.local.RideOutboxStatus
 import com.elysium369.meet.ride.data.remote.RideCommandPayload
 import com.elysium369.meet.ride.domain.RideCommandType
 import com.elysium369.meet.ride.domain.RideCommandEnvelope
+import com.elysium369.meet.ride.observability.RideObservability
 import com.elysium369.meet.ride.work.RideCommandSyncWorker
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.jan.supabase.gotrue.auth
@@ -62,6 +63,36 @@ class RideCommandRepository @Inject constructor(
         envelope: RideCommandEnvelope,
         payload: RideCommandPayload = RideCommandPayload(),
         now: Long = System.currentTimeMillis(),
+    ): RideCommandEnqueueResult {
+        val startedAt = System.currentTimeMillis()
+        val commandCategory = envelope.type.name.lowercase()
+        RideObservability.event(
+            "ride_outbox_enqueue_started",
+            requestId = envelope.rideId.value,
+            detail = commandCategory,
+        )
+        val result = enqueueInternal(envelope, payload, now)
+        val (outcome, category) = when (result) {
+            RideCommandEnqueueResult.Enqueued -> "PENDING" to "command_enqueued"
+            RideCommandEnqueueResult.AlreadyQueued -> "PENDING" to "duplicate"
+            RideCommandEnqueueResult.AuthenticationRequired -> "REJECTED" to "authentication_required"
+            is RideCommandEnqueueResult.IdempotencyConflict -> "REJECTED" to "conflict"
+            is RideCommandEnqueueResult.InvalidCommand -> "REJECTED" to "invalid_request"
+        }
+        RideObservability.event(
+            "ride_outbox_enqueue_result",
+            outcome = outcome,
+            requestId = envelope.rideId.value,
+            detail = category,
+            latencyMs = System.currentTimeMillis() - startedAt,
+        )
+        return result
+    }
+
+    private suspend fun enqueueInternal(
+        envelope: RideCommandEnvelope,
+        payload: RideCommandPayload,
+        now: Long,
     ): RideCommandEnqueueResult {
         if (
             envelope.expectedVersion.value <= 0 &&

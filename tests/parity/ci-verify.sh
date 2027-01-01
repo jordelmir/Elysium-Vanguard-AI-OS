@@ -37,7 +37,9 @@ cat "$TS_RESULT"
 echo
 echo "=== Kotlin parity ==="
 if [[ -f "$REPO_ROOT/android/gradlew" ]]; then
-  ( cd "$REPO_ROOT/android" && ./gradlew --no-parallel :app:testDebugUnitTest \
+  ( cd "$REPO_ROOT/android" && ./gradlew --no-daemon --no-parallel \
+      -Dorg.gradle.workers.max=1 -Dorg.gradle.jvmargs=-Xmx2304m \
+      :app:testDebugUnitTest \
       --tests 'com.elysium369.meet.core.reports.HashEngineParityTest' \
       --tests 'com.elysium369.meet.ride.data.RidePricingAuthorityParityTest' \
       --info --quiet ) || {
@@ -65,7 +67,7 @@ echo
 echo "=== Pricing authority parity ==="
 ( cd "$REPO_ROOT" && npm_config_update_notifier=false npx tsx \
     tests/parity/pricing-authority-parity.ts \
-    tests/parity/fixtures/crc-ride-pricing-v2.json > "$PRICING_TS_RESULT" ) || {
+    tests/parity/fixtures/crc-ride-pricing-v4.json > "$PRICING_TS_RESULT" ) || {
   cat "$PRICING_TS_RESULT"
   echo "Pricing authority parity FAILED"
   exit 1

@@ -378,7 +378,7 @@ class SupabaseRideCommandGateway @Inject constructor() : RideCommandGateway {
                             ?.let { runCatching { json.parseToJsonElement(it) }.getOrNull() }
                             ?: buildJsonObject {}
                         put("p_preferences", preferencesJson)
-                        if (rateCardVersion >= 3L) {
+                        if (type != RideCommandType.PUBLISH_GUEST && rateCardVersion >= 3L) {
                             put("p_market_id", "CR_GAM")
                             put("p_service_category_id", "STD_RIDE")
                         }

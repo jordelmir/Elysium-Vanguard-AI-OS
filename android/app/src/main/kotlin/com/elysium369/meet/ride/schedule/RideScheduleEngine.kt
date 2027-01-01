@@ -1,10 +1,10 @@
 package com.elysium369.meet.ride.schedule
 
-import android.util.Log
 import com.elysium369.meet.data.local.dao.ScheduledRideDao
 import com.elysium369.meet.data.local.entities.FavoriteRouteEntity
 import com.elysium369.meet.data.local.entities.ScheduledRideEntity
 import com.elysium369.meet.ride.domain.RideFareMode
+import com.elysium369.meet.ride.observability.RideObservability
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -172,7 +172,13 @@ class RideScheduleEngine @Inject constructor(
             notes = notes,
         )
         scheduleDao.upsert(ride.toEntity())
-        Log.i("RideScheduleEngine", "Scheduled ride: ${ride.scheduleId} at $scheduledAtEpochMs")
+        RideObservability.event(
+            "ride_schedule_created",
+            outcome = "SUCCEEDED",
+            requestId = ride.scheduleId,
+            count = ride.stops.size,
+            detail = "ride_scheduled",
+        )
         return ride
     }
 

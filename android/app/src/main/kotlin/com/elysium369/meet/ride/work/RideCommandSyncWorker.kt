@@ -1,9 +1,7 @@
 package com.elysium369.meet.ride.work
 
 import android.content.Context
-import android.util.Log
 import androidx.hilt.work.HiltWorker
-import com.elysium369.meet.BuildConfig
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -51,8 +49,16 @@ class RideCommandSyncWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         val sessionUserId = SupabaseModule.client.auth.currentUserOrNull()?.id
-            ?: return Result.retry()
+            ?: run {
+                RideObservability.event(
+                    "ride_outbox_worker_started",
+                    outcome = "PENDING",
+                    detail = "authentication_required",
+                )
+                return Result.retry()
+            }
         val startedAt = System.currentTimeMillis()
+        RideObservability.event("ride_outbox_worker_started", detail = "worker_started")
 
         // Time and transport failure never prove that a trip was cancelled.
 
@@ -65,11 +71,24 @@ class RideCommandSyncWorker @AssistedInject constructor(
             now = startedAt,
         )
         val commands = outboxDao.acquireBatch(startedAt, BATCH_SIZE)
-        if (commands.isEmpty()) return Result.success()
+        if (commands.isEmpty()) {
+            RideObservability.event("ride_outbox_worker_empty", detail = "worker_empty")
+            return Result.success()
+        }
+        RideObservability.event(
+            "ride_outbox_worker_started",
+            count = commands.size,
+            detail = "command_started",
+        )
 
         var retryNeeded = false
         commands.forEach { entity ->
             val commandStartedAt = System.currentTimeMillis()
+            RideObservability.event(
+                "ride_outbox_command_started",
+                requestId = entity.rideId,
+                detail = entity.commandType.lowercase(),
+            )
             if (entity.actorSessionUserId != sessionUserId ||
                 SupabaseModule.client.auth.currentUserOrNull()?.id != entity.actorSessionUserId) {
                 retryNeeded = true
@@ -77,6 +96,12 @@ class RideCommandSyncWorker @AssistedInject constructor(
                     entity = entity,
                     code = "AUTH_SESSION_MISMATCH",
                     message = "El comando pertenece a otra sesión autenticada",
+                )
+                RideObservability.event(
+                    "ride_outbox_retry_scheduled",
+                    outcome = "PENDING",
+                    requestId = entity.rideId,
+                    detail = "authentication_required",
                 )
                 return@forEach
             }
@@ -94,6 +119,12 @@ class RideCommandSyncWorker @AssistedInject constructor(
                     errorMessage = error.safeMessage(),
                     correlationId = null,
                     now = System.currentTimeMillis(),
+                )
+                RideObservability.event(
+                    "ride_outbox_dead_letter",
+                    outcome = "FAILED",
+                    requestId = entity.rideId,
+                    detail = "invalid_local_command",
                 )
                 return@forEach
             }
@@ -147,26 +178,14 @@ class RideCommandSyncWorker @AssistedInject constructor(
             when (val result = gateway.execute(command)) {
                 is RideCommandGatewayResult.Accepted -> {
                     val now = System.currentTimeMillis()
-                    if (BuildConfig.DEBUG) {
-                        Log.i(
-                            "ElysiumRides",
-                            buildString {
-                                append("COMMAND_ACK")
-                                append(" type=")
-                                append(entity.commandType)
-                                append(" ride=")
-                                append(entity.rideId.take(8))
-                                append(" expectedVersion=")
-                                append(entity.expectedVersion)
-                                append(" serverVersion=")
-                                append(result.serverVersion)
-                                append(" status=")
-                                append(result.status)
-                                append(" correlation=")
-                                append(result.correlationId)
-                            }
-                        )
-                    }
+                    RideObservability.event(
+                        "ride_outbox_command_result",
+                        outcome = "SUCCEEDED",
+                        requestId = entity.rideId,
+                        count = result.serverVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        detail = "server_ack",
+                        latencyMs = now - commandStartedAt,
+                    )
                     RideObservability.record(
                         RideObservability.event(
                             type = entity.commandType.successTelemetryType(),
@@ -257,28 +276,6 @@ class RideCommandSyncWorker @AssistedInject constructor(
                     }
                 }
                 is RideCommandGatewayResult.Rejected -> {
-                    if (BuildConfig.DEBUG) {
-                        Log.w(
-                            "ElysiumRides",
-                            buildString {
-                                append("COMMAND_REJECTED")
-                                append(" type=")
-                                append(entity.commandType)
-                                append(" ride=")
-                                append(entity.rideId.take(8))
-                                append(" expectedVersion=")
-                                append(entity.expectedVersion)
-                                append(" currentVersion=")
-                                append(result.currentServerVersion)
-                                append(" code=")
-                                append(result.code)
-                                append(" retryable=")
-                                append(result.retryable)
-                                append(" correlation=")
-                                append(result.correlationId)
-                            }
-                        )
-                    }
                     if (entity.commandType == RideCommandType.VERIFY_BOARDING_PIN.name &&
                         result.code.startsWith("BOARDING_PIN_")
                     ) {
@@ -296,6 +293,13 @@ class RideCommandSyncWorker @AssistedInject constructor(
                             correlationId = result.correlationId,
                             errorCode = result.code,
                         ),
+                    )
+                    RideObservability.event(
+                        "ride_outbox_command_result",
+                        outcome = "REJECTED",
+                        requestId = entity.rideId,
+                        detail = "server_rejected",
+                        latencyMs = System.currentTimeMillis() - commandStartedAt,
                     )
                     val isConflict = result.code in CONFLICT_CODES
                     if (isConflict) {
@@ -330,6 +334,12 @@ class RideCommandSyncWorker @AssistedInject constructor(
                         (entity.commandType == RideCommandType.CANCEL.name || entity.attemptCount < MAX_ATTEMPTS)
                     ) {
                         retryNeeded = true
+                        RideObservability.event(
+                            "ride_outbox_retry_scheduled",
+                            outcome = "PENDING",
+                            requestId = entity.rideId,
+                            detail = if (isConflict) "conflict" else "retry_scheduled",
+                        )
                         finishRetry(
                             entity = entity,
                             code = result.code,
@@ -337,6 +347,12 @@ class RideCommandSyncWorker @AssistedInject constructor(
                             correlationId = result.correlationId,
                         )
                     } else {
+                        RideObservability.event(
+                            "ride_outbox_dead_letter",
+                            outcome = "FAILED",
+                            requestId = entity.rideId,
+                            detail = if (isConflict) "conflict" else "remote_error",
+                        )
                         outboxDao.finishFailure(
                             idempotencyKey = entity.idempotencyKey,
                             status = when {
@@ -355,6 +371,13 @@ class RideCommandSyncWorker @AssistedInject constructor(
                     }
                 }
                 is RideCommandGatewayResult.TransportFailure -> {
+                    RideObservability.event(
+                        "ride_outbox_command_result",
+                        outcome = "FAILED",
+                        requestId = entity.rideId,
+                        detail = "transport_failure",
+                        latencyMs = System.currentTimeMillis() - commandStartedAt,
+                    )
                     RideObservability.record(
                         RideObservability.event(
                             type = RideTelemetryEventType.SYNC_FAILED,
@@ -367,12 +390,24 @@ class RideCommandSyncWorker @AssistedInject constructor(
                     )
                     if (entity.commandType == RideCommandType.CANCEL.name || entity.attemptCount < MAX_ATTEMPTS) {
                         retryNeeded = true
+                        RideObservability.event(
+                            "ride_outbox_retry_scheduled",
+                            outcome = "PENDING",
+                            requestId = entity.rideId,
+                            detail = "network_unavailable",
+                        )
                         finishRetry(
                             entity = entity,
                             code = result.code,
                             message = result.message,
                         )
                     } else {
+                        RideObservability.event(
+                            "ride_outbox_dead_letter",
+                            outcome = "FAILED",
+                            requestId = entity.rideId,
+                            detail = "network_unavailable",
+                        )
                         outboxDao.finishFailure(
                             idempotencyKey = entity.idempotencyKey,
                             status = RideOutboxStatus.DEAD_LETTER,
@@ -412,6 +447,13 @@ class RideCommandSyncWorker @AssistedInject constructor(
                 syncState = syncState,
                 syncedAt = System.currentTimeMillis(),
                 correlationId = correlationId,
+            )
+            RideObservability.event(
+                "ride_snapshot_reconciled",
+                outcome = "SUCCEEDED",
+                requestId = snapshot.rideId,
+                count = snapshot.version.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                detail = "snapshot_reconciled",
             )
             true
         }

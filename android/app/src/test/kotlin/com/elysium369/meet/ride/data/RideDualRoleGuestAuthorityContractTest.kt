@@ -28,6 +28,10 @@ class RideDualRoleGuestAuthorityContractTest {
         assertTrue(sql.contains("derived_from_application_id"))
         assertTrue(gateway.contains("\"ride_create_guest_request_v1\""))
         assertTrue(gateway.contains("p_guest_phone_e164"))
+        assertTrue(
+            "v4 market arguments belong only to the authenticated request RPC",
+            gateway.contains("type != RideCommandType.PUBLISH_GUEST && rateCardVersion >= 3L"),
+        )
     }
 
     @Test

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "label": "CR_GAM STD_RIDE canonical pricing parity v4",
+  "marketId": "CR_GAM",
+  "serviceCategoryId": "STD_RIDE",
+  "rateCardVersion": 4,
+  "currency": "CRC",
+  "currencyDecimalPlaces": 0,
+  "baseFareMinor": 0,
+  "distanceRateMinorPerKm": 300,
+  "timeRateMinorPerMinute": 60,
+  "minimumFareMinor": 900,
+  "meteredMinimumFareMinor": 900,
+  "bookingFeeMinor": 0,
+  "platformCommissionBasisPoints": 500
+}

@@ -6,6 +6,34 @@ import org.junit.Test
 
 class RideActiveSelectionPolicyTest {
     @Test
+    fun completedReceiptCanBeRestoredOnlyFromAuthoritativePassengerProjection() {
+        assertTrue(
+            RideActiveSelectionPolicy.canRestoreCompletedPassengerReceipt(
+                passengerActorIds = setOf("cloud-passenger", "local-passenger"),
+                passengerId = "cloud-passenger",
+                serverState = "COMPLETED",
+                serverVersion = 9,
+            ),
+        )
+        assertFalse(
+            RideActiveSelectionPolicy.canRestoreCompletedPassengerReceipt(
+                passengerActorIds = setOf("other-passenger"),
+                passengerId = "cloud-passenger",
+                serverState = "COMPLETED",
+                serverVersion = 9,
+            ),
+        )
+        assertFalse(
+            RideActiveSelectionPolicy.canRestoreCompletedPassengerReceipt(
+                passengerActorIds = setOf("cloud-passenger"),
+                passengerId = "cloud-passenger",
+                serverState = "COMPLETED",
+                serverVersion = 0,
+            ),
+        )
+    }
+
+    @Test
     fun passengerCannotRestoreForeignRideSelectedInDriverMode() {
         assertFalse(
             RideActiveSelectionPolicy.canSelect(

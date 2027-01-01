@@ -389,7 +389,7 @@ object PlatformTrustCenterGateway {
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            android.util.Log.w("PlatformTrustCenter", "Storage fallback list failed: ${e.message}")
+            android.util.Log.w("PlatformTrustCenter", "Storage fallback list unavailable")
             emptyList()
         }
     }
@@ -412,7 +412,7 @@ object PlatformTrustCenterGateway {
             if (!file.isFile || file.length() !in 1..MAX_EVIDENCE_BYTES) {
                 android.util.Log.w(
                     "PlatformTrustCenter",
-                    "Skipping evidence ${evidence.kind}: file missing or invalid at ${evidence.localPath}",
+                    "Skipping evidence category=${evidence.kind}: file missing or invalid",
                 )
                 continue
             }
@@ -439,7 +439,7 @@ object PlatformTrustCenterGateway {
                 .onFailure { e ->
                     android.util.Log.w(
                         "PlatformTrustCenter",
-                        "Failed to upload evidence ${evidence.kind}: ${e.message}",
+                        "Evidence upload failed for category=${evidence.kind}",
                     )
                 }
         }

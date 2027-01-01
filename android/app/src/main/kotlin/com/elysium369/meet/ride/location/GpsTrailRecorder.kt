@@ -2,7 +2,7 @@ package com.elysium369.meet.ride.location
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.util.Log
+import com.elysium369.meet.ride.observability.RideObservability
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -15,7 +15,6 @@ import java.io.File
  * When the ride completes, the trail is finalized and can be exported as PDF.
  */
 object GpsTrailRecorder {
-    private const val TAG = "GpsTrailRecorder"
     private const val DIR_NAME = "gps_forensic_trails"
     private const val MAX_POINTS_PER_RIDE = 10_000
     private val writeLock = Any()
@@ -49,7 +48,12 @@ object GpsTrailRecorder {
         }
         writeAtomically(file, meta.toString())
         activeRidePrefs(context).edit().putString("active_ride_id", rideId).apply()
-        Log.i(TAG, "Started recording trail for ride $rideId")
+        RideObservability.event(
+            "ride_trail_record_started",
+            requestId = rideId,
+            outcome = "STARTED",
+            detail = "trail_loaded",
+        )
     }
 
     /**
@@ -88,7 +92,12 @@ object GpsTrailRecorder {
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to record GPS point: ${e.message}")
+            RideObservability.event(
+                "ride_trail_record_failed",
+                requestId = rideId,
+                outcome = "FAILED",
+                detail = "local_write_failure",
+            )
         }
     }
 
@@ -103,11 +112,22 @@ object GpsTrailRecorder {
             json.put("completedAtEpochMs", System.currentTimeMillis())
             synchronized(writeLock) { writeAtomically(file, json.toString()) }
             activeRidePrefs(context).edit().remove("active_ride_id").apply()
-            Log.i(TAG, "Stopped recording trail for ride $rideId")
+            RideObservability.event(
+                "ride_trail_record_stopped",
+                requestId = rideId,
+                outcome = "SUCCEEDED",
+                count = json.optJSONArray("points")?.length(),
+                detail = "trail_loaded",
+            )
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to stop recording: ${e.message}")
+            RideObservability.event(
+                "ride_trail_record_failed",
+                requestId = rideId,
+                outcome = "FAILED",
+                detail = "local_write_failure",
+            )
         }
     }
 
@@ -137,11 +157,24 @@ object GpsTrailRecorder {
                 driverId = json.getString("driverId"),
                 passengerId = json.getString("passengerId"),
                 points = points,
-            )
+            ).also {
+                RideObservability.event(
+                    "ride_trail_loaded",
+                    requestId = rideId,
+                    outcome = "SUCCEEDED",
+                    count = points.size,
+                    detail = "trail_loaded",
+                )
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to load trail: ${e.message}")
+            RideObservability.event(
+                "ride_trail_loaded",
+                requestId = rideId,
+                outcome = "FAILED",
+                detail = "local_write_failure",
+            )
             null
         }
     }
@@ -177,6 +210,12 @@ object GpsTrailRecorder {
      * Delete a trail file after successful export.
      */
     fun deleteTrail(context: Context, rideId: String) {
-        trailFile(context, rideId).delete()
+        val deleted = trailFile(context, rideId).delete()
+        RideObservability.event(
+            "ride_trail_deleted",
+            requestId = rideId,
+            outcome = if (deleted) "SUCCEEDED" else "SKIPPED",
+            detail = "trail_deleted",
+        )
     }
 }

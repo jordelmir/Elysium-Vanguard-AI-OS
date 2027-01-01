@@ -303,6 +303,7 @@ class RideRemoteProjectionRepository @Inject constructor(
         driverTotalTrips = 0,
         vehicleDescription = vehicleDisplayName ?: "Vehículo pendiente de confirmar",
         counterPrice = fareMinor.toLegacyMajor(currency),
+        counterPriceMinor = fareMinor,
         currency = currency,
         estimatedArrivalMin = ((etaSeconds ?: 0) / 60.0).toInt(),
         driverLatitude = 0.0,
@@ -310,6 +311,7 @@ class RideRemoteProjectionRepository @Inject constructor(
         message = null,
         status = overrideState ?: state,
         createdAt = createdAt.toEpochMillisOr(0L),
+        serverProjectionConfirmed = true,
     )
 
     private fun Long.toLegacyMajor(currency: String): Double =

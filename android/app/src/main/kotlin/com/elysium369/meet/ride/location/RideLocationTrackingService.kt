@@ -21,6 +21,7 @@ import com.elysium369.meet.core.operations.ActiveOperationType
 import com.elysium369.meet.core.operations.ActiveOperationsKernel
 import com.elysium369.meet.ride.work.RideLocationBreadcrumb
 import com.elysium369.meet.ride.work.RideLocationBreadcrumbWorker
+import com.elysium369.meet.ride.observability.RideObservability
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -49,6 +50,9 @@ class RideLocationTrackingService : Service() {
     private var lastCaptureAt = 0L
     private var lastSequence = 0L
     private var requestingUpdates = false
+    private var acceptedSampleCount = 0
+    private var rejectedStaleSampleCount = 0
+    private var rejectedAccuracySampleCount = 0
 
     private val callback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -72,9 +76,28 @@ class RideLocationTrackingService : Service() {
         // global preference could resume exact GPS for a stale trip/account.
         val tripId = intent?.getStringExtra(EXTRA_TRIP_ID)?.takeIf { it.isNotBlank() }
             ?: run {
+                RideObservability.event(
+                    "driver_tracking_service_started",
+                    outcome = "REJECTED",
+                    detail = "no_trip_id",
+                )
                 stopSelf()
                 return START_NOT_STICKY
             }
+        if (activeTripId == tripId) {
+            // The ViewModel and a visible trip screen can both observe the
+            // same authoritative state. Keep one operation and one location
+            // callback for that trip.
+            startVisibleNotification()
+            startLocationUpdates()
+            return START_NOT_STICKY
+        }
+        if (activeTripId != null || operationId != null) {
+            locationClient.removeLocationUpdates(callback)
+            requestingUpdates = false
+            operationId?.let(activeOpsKernel::complete)
+            operationId = null
+        }
         activeTripId = tripId
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().putString(KEY_ACTIVE_TRIP, tripId).apply()
         startVisibleNotification()
@@ -87,6 +110,12 @@ class RideLocationTrackingService : Service() {
             metadata = mapOf("sampleIntervalMs" to SAMPLE_INTERVAL_MS.toString()),
         )
         operationId = op.operationId
+        RideObservability.event(
+            "driver_tracking_service_started",
+            requestId = tripId,
+            outcome = "STARTED",
+            detail = "service_start",
+        )
 
         return START_NOT_STICKY
     }
@@ -94,6 +123,15 @@ class RideLocationTrackingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        activeTripId?.let { tripId ->
+            RideObservability.event(
+                "driver_tracking_service_stopped",
+                requestId = tripId,
+                outcome = "SUCCEEDED",
+                count = acceptedSampleCount,
+                detail = "service_stop",
+            )
+        }
         operationId?.let { activeOpsKernel.complete(it) }
         locationClient.removeLocationUpdates(callback)
         requestingUpdates = false
@@ -101,7 +139,16 @@ class RideLocationTrackingService : Service() {
     }
 
     private fun startLocationUpdates() {
-        if (requestingUpdates || !hasLocationPermission()) return
+        if (requestingUpdates) return
+        if (!hasLocationPermission()) {
+            RideObservability.event(
+                "driver_tracking_permission_blocked",
+                requestId = activeTripId,
+                outcome = "DENIED",
+                detail = "permission_missing",
+            )
+            return
+        }
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, SAMPLE_INTERVAL_MS)
             .setMinUpdateIntervalMillis(MIN_SAMPLE_INTERVAL_MS)
             .setMinUpdateDistanceMeters(MIN_SAMPLE_DISTANCE_METERS)
@@ -109,7 +156,19 @@ class RideLocationTrackingService : Service() {
         try {
             locationClient.requestLocationUpdates(request, callback, mainLooper)
             requestingUpdates = true
+            RideObservability.event(
+                "ride_location_tracking_started",
+                requestId = activeTripId,
+                outcome = "STARTED",
+                detail = "provider_started",
+            )
         } catch (_: SecurityException) {
+            RideObservability.event(
+                "driver_tracking_permission_blocked",
+                requestId = activeTripId,
+                outcome = "DENIED",
+                detail = "permission_missing",
+            )
             stopTracking()
         }
     }
@@ -117,9 +176,37 @@ class RideLocationTrackingService : Service() {
     private fun enqueueIfUsable(tripId: String, location: Location) {
         val now = System.currentTimeMillis()
         val capturedAt = location.time.takeIf { it > 0L } ?: now
-        if (now - capturedAt > MAX_LOCATION_AGE_MS || location.accuracy !in 0f..MAX_ACCURACY_METERS) return
-        if (now - lastCaptureAt < MIN_SAMPLE_INTERVAL_MS) return
+        if (capturedAt > now || now - capturedAt > MAX_LOCATION_AGE_MS) {
+            rejectedStaleSampleCount += 1
+            RideObservability.event(
+                "ride_location_sample_rejected",
+                requestId = tripId,
+                outcome = "REJECTED",
+                detail = "stale_sample",
+            )
+            return
+        }
+        if (!location.accuracy.isFinite() || location.accuracy !in 0f..MAX_ACCURACY_METERS) {
+            rejectedAccuracySampleCount += 1
+            RideObservability.event(
+                "ride_location_sample_rejected",
+                requestId = tripId,
+                outcome = "REJECTED",
+                detail = "inaccurate_sample",
+            )
+            return
+        }
+        if (now - lastCaptureAt < MIN_SAMPLE_INTERVAL_MS) {
+            RideObservability.event(
+                "ride_location_sample_rejected",
+                requestId = tripId,
+                outcome = "SKIPPED",
+                detail = "sample_rate_limited",
+            )
+            return
+        }
         lastCaptureAt = now
+        acceptedSampleCount += 1
         lastSequence = maxOf(capturedAt, lastSequence + 1L)
         val breadcrumb = RideLocationBreadcrumb(
             latitude = location.latitude,
@@ -135,6 +222,13 @@ class RideLocationTrackingService : Service() {
             tripId = tripId,
             sequence = lastSequence,
             sample = breadcrumb,
+        )
+        RideObservability.event(
+            "ride_location_sample_queued",
+            requestId = tripId,
+            outcome = "PENDING",
+            count = acceptedSampleCount,
+            detail = "encrypted_queue",
         )
         // Also record locally for forensic PDF export
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -178,11 +272,21 @@ class RideLocationTrackingService : Service() {
     }
 
     private fun stopTracking() {
+        val stoppedTripId = activeTripId
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().remove(KEY_ACTIVE_TRIP).apply()
         activeTripId = null
         locationClient.removeLocationUpdates(callback)
         requestingUpdates = false
+        operationId?.let(activeOpsKernel::complete)
+        operationId = null
         stopForeground(STOP_FOREGROUND_REMOVE)
+        RideObservability.event(
+            "ride_location_tracking_stopped",
+            requestId = stoppedTripId,
+            outcome = "SUCCEEDED",
+            count = acceptedSampleCount,
+            detail = "service_stop",
+        )
         stopSelf()
     }
 

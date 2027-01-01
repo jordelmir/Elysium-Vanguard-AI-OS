@@ -2,6 +2,16 @@ package com.elysium369.meet.ride.domain
 
 /** Prevents a role switch or stale Room pointer from exposing another actor's ride. */
 object RideActiveSelectionPolicy {
+    fun canRestoreCompletedPassengerReceipt(
+        passengerActorIds: Set<String>,
+        passengerId: String,
+        serverState: String?,
+        serverVersion: Long,
+    ): Boolean =
+        serverVersion > 0L &&
+            serverState.equals("COMPLETED", ignoreCase = true) &&
+            passengerId in passengerActorIds
+
     fun canSelect(
         ownerId: String?,
         driverMode: Boolean,

@@ -14,6 +14,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.elysium369.meet.MainActivity
 import com.elysium369.meet.R
+import com.elysium369.meet.data.local.entities.RideChatMessageEntity
+import com.elysium369.meet.data.local.entities.RideOfferEntity
+import com.elysium369.meet.ride.observability.RideObservability
+import com.elysium369.meet.ride.notification.RideNotificationCoordinator
+import com.elysium369.meet.ride.notification.RideNotificationPolicy
 
 /**
  * ══════════════════════════════════════════════════════════════════════
@@ -52,10 +57,11 @@ object ElysiumNotificationHub {
     private var isInitialized = false
 
     // ── Track previous counts to detect new items (ViewModel-level) ──
-    @Volatile private var lastKnownOfferCount = 0
-    @Volatile private var lastKnownChatCount = 0
+    private val lastKnownOfferIdsByTrip = mutableMapOf<String, Set<String>>()
+    private val lastKnownChatIdsByTrip = mutableMapOf<String, Set<String>>()
     @Volatile private var lastKnownServiceBidCounts = mutableMapOf<String, Int>()
-    @Volatile private var lastKnownRideState = ""
+    private val lastKnownRideStates = mutableMapOf<String, String>()
+    private val lastKnownRideVersions = mutableMapOf<String, Long>()
 
     fun init(context: Context) {
         if (isInitialized) return
@@ -189,28 +195,28 @@ object ElysiumNotificationHub {
             context = context,
             id = 7_250 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_DISPATCH,
-            title = "🚕 ¡NUEVA OFERTA DE VIAJE!",
-            body = "$driverName ofrece llevarte por ₡${priceCrc.toInt()} CRC. Toca para ver la oferta.",
+            title = "🚕 Nueva oferta de viaje",
+            body = "El servidor confirmó una oferta. Abre Elysium Viajes para revisar los detalles.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_CALL
+            category = NotificationCompat.CATEGORY_CALL,
+            observabilityEvent = "notification_offer_observed",
+            observabilityDetail = "ride_offer",
         )
     }
 
     /** Pop-up cuando la oferta es ACEPTADA — tanto para pasajero como conductor */
     fun showOfferAcceptedPopUp(context: Context, tripId: String, partyName: String, priceCrc: Double, isDriver: Boolean) {
-        val title = if (isDriver) "🎉 ¡OFERTA ACEPTADA!" else "✅ ¡VIAJE CONFIRMADO!"
-        val body = if (isDriver) {
-            "$partyName aceptó tu tarifa de ₡${priceCrc.toInt()} CRC. Dirígete al punto de recogida."
-        } else {
-            "Tu conductor $partyName está en camino. Tarifa: ₡${priceCrc.toInt()} CRC."
-        }
+        val title = if (isDriver) "Oferta aceptada" else "Viaje confirmado"
+        val body = "El servidor confirmó el cambio. Abre Elysium Viajes para continuar con el siguiente paso."
         postHeadsUpPopUp(
             context = context,
             id = 7_300 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_DISPATCH,
             title = title, body = body,
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_EVENT
+            category = NotificationCompat.CATEGORY_EVENT,
+            observabilityEvent = "notification_state_observed",
+            observabilityDetail = "ride_state",
         )
     }
 
@@ -220,10 +226,12 @@ object ElysiumNotificationHub {
             context = context,
             id = 7_500 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_DISPATCH,
-            title = "📍 ¡TU CHOFER HA LLEGADO!",
-            body = "Esperando en: $pickupAddress. Comparte el PIN de abordaje.",
+            title = "Tu conductor llegó",
+            body = "Verifica el vehículo y al conductor antes de compartir el PIN de abordaje.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_EVENT
+            category = NotificationCompat.CATEGORY_EVENT,
+            observabilityEvent = "notification_state_observed",
+            observabilityDetail = "ride_state",
         )
     }
 
@@ -233,10 +241,12 @@ object ElysiumNotificationHub {
             context = context,
             id = 7_150 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_DISPATCH,
-            title = "🔔 ¡NUEVA SOLICITUD DE VIAJE!",
-            body = "De: $pickupAddress → $destAddress. Tarifa: ₡${priceCrc.toInt()} CRC. Toca para ofertar.",
+            title = "Nueva solicitud de viaje",
+            body = "Hay una solicitud disponible. Abre Elysium Viajes para revisar sus detalles.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_CALL
+            category = NotificationCompat.CATEGORY_CALL,
+            observabilityEvent = "notification_offer_observed",
+            observabilityDetail = "incoming_ride",
         )
     }
 
@@ -246,10 +256,12 @@ object ElysiumNotificationHub {
             context = context,
             id = 7_550 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_TRACKING,
-            title = "🚀 VIAJE EN CURSO",
-            body = "En ruta hacia: $destination. Monitoreo de seguridad activo.",
+            title = "Viaje en curso",
+            body = "El servidor confirmó que el viaje está en curso. Abre Elysium Viajes para ver el progreso.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_NAVIGATION
+            category = NotificationCompat.CATEGORY_NAVIGATION,
+            observabilityEvent = "notification_state_observed",
+            observabilityDetail = "ride_state",
         )
     }
 
@@ -259,24 +271,27 @@ object ElysiumNotificationHub {
             context = context,
             id = 7_600 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_DISPATCH,
-            title = "🏁 ¡VIAJE COMPLETADO!",
-            body = "Has llegado a tu destino. Total: $totalFare. Toca para calificar.",
+            title = "Viaje completado",
+            body = "El servidor confirmó la finalización. Revisa el recibo desde la app.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_STATUS
+            category = NotificationCompat.CATEGORY_STATUS,
+            observabilityEvent = "notification_state_observed",
+            observabilityDetail = "ride_state",
         )
     }
 
     /** Pop-up cuando un viaje se CANCELA */
     fun showTripCancelledPopUp(context: Context, tripId: String, byWhom: String, reason: String) {
-        val reasonText = if (reason.isNotBlank()) ": $reason" else ""
         postHeadsUpPopUp(
             context = context,
             id = 7_700 + (tripId.hashCode() and 0x3FFF_FFFF),
             channelId = CHANNEL_RIDES_DISPATCH,
-            title = "❌ VIAJE CANCELADO",
-            body = "Cancelado por $byWhom$reasonText. Puedes solicitar uno nuevo.",
+            title = "Viaje cancelado",
+            body = "El servidor confirmó la cancelación. Revisa el estado desde Elysium Viajes.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_EVENT
+            category = NotificationCompat.CATEGORY_EVENT,
+            observabilityEvent = "notification_state_observed",
+            observabilityDetail = "ride_state",
         )
     }
 
@@ -356,16 +371,16 @@ object ElysiumNotificationHub {
 
     /** Pop-up cuando llega un mensaje de chat en un viaje */
     fun showRideChatMessagePopUp(context: Context, senderName: String, senderRole: String, messageText: String?) {
-        val roleLabel = if (senderRole == "DRIVER") "Conductor" else "Pasajero"
-        val body = messageText?.take(120) ?: "Mensaje de audio recibido"
         postHeadsUpPopUp(
             context = context,
             id = 10_100 + (senderName.hashCode() and 0xFFFF),
             channelId = CHANNEL_CHAT_MESSAGES,
-            title = "💬 $roleLabel: $senderName",
-            body = body,
+            title = "Nuevo mensaje de viaje",
+            body = "Abre Elysium Viajes para leer el mensaje.",
             action = "OPEN_RIDE",
-            category = NotificationCompat.CATEGORY_MESSAGE
+            category = NotificationCompat.CATEGORY_MESSAGE,
+            observabilityEvent = "notification_chat_observed",
+            observabilityDetail = "ride_chat",
         )
     }
 
@@ -643,24 +658,39 @@ object ElysiumNotificationHub {
         price: Double,
         pickupAddress: String,
         destAddress: String,
-        currency: String
+        currency: String,
+        serverVersion: Long,
     ) {
-        if (effectiveState == lastKnownRideState) return
-        lastKnownRideState = effectiveState
+        if (serverVersion <= 0L) {
+            RideObservability.event("notification_authority_blocked", outcome = "REJECTED", detail = "non_authoritative")
+            return
+        }
+        val safeState = effectiveState.uppercase().takeIf {
+            it in setOf("ACCEPTED", "DRIVER_EN_ROUTE", "ARRIVED", "IN_PROGRESS", "COMPLETED", "CANCELLED")
+        } ?: return
+        val audienceKey = "$requestId:${if (isDriver) "DRIVER" else "PASSENGER"}"
+        val shouldNotify = synchronized(lastKnownRideStates) {
+            val previousVersion = lastKnownRideVersions[audienceKey] ?: 0L
+            val previousState = lastKnownRideStates[audienceKey]
+            if (serverVersion <= previousVersion) return@synchronized false
+            lastKnownRideVersions[audienceKey] = serverVersion
+            if (safeState != previousState) lastKnownRideStates[audienceKey] = safeState
+            RideNotificationPolicy.shouldNotifyProjectionTransition(
+                previousState = previousState,
+                previousVersion = previousVersion,
+                nextState = safeState,
+                nextVersion = serverVersion,
+            )
+        }
+        if (!shouldNotify) return
+        RideObservability.event("notification_state_observed", requestId = requestId, detail = "ride_state")
 
-        when (effectiveState) {
-            "ACCEPTED" -> showOfferAcceptedPopUp(
-                context, requestId,
-                partyName ?: if (isDriver) "El pasajero" else "Tu conductor",
-                price, isDriver
-            )
-            "ARRIVED" -> if (!isDriver) showDriverArrivedPopUp(context, requestId, pickupAddress)
-            "IN_PROGRESS" -> showTripStartedPopUp(context, requestId, destAddress)
-            "COMPLETED" -> showTripCompletedPopUp(context, requestId, "$price $currency")
-            "CANCELLED" -> showTripCancelledPopUp(
-                context, requestId,
-                if (isDriver) "el pasajero" else "el conductor", ""
-            )
+        when (safeState) {
+            "ACCEPTED", "DRIVER_EN_ROUTE" -> showOfferAcceptedPopUp(context, requestId, "", 0.0, isDriver)
+            "ARRIVED" -> if (!isDriver) showDriverArrivedPopUp(context, requestId, "")
+            "IN_PROGRESS" -> showTripStartedPopUp(context, requestId, "")
+            "COMPLETED" -> showTripCompletedPopUp(context, requestId, "")
+            "CANCELLED" -> showTripCancelledPopUp(context, requestId, "", "")
         }
     }
 
@@ -668,22 +698,23 @@ object ElysiumNotificationHub {
      * Procesa nuevas ofertas de viaje y dispara pop-up si hay nuevas.
      * Llamar desde el collector de `rideDao.getOffersForRequest()` en el ViewModel.
      */
-    fun processNewOffers(context: Context, tripId: String, offers: List<Any>, isDriver: Boolean) {
-        if (!isDriver && offers.size > lastKnownOfferCount) {
-            // Usar reflexión ligera para acceder a campos — evitar import directo circular
-            val latestOffer = offers.lastOrNull()
-            if (latestOffer != null) {
-                try {
-                    val driverName = latestOffer.javaClass.getMethod("getDriverName").invoke(latestOffer) as? String ?: "Conductor"
-                    val counterPrice = latestOffer.javaClass.getMethod("getCounterPrice").invoke(latestOffer) as? Double ?: 0.0
-                    val status = latestOffer.javaClass.getMethod("getStatus").invoke(latestOffer) as? String ?: ""
-                    if (status == "PENDING") {
-                        showOfferReceivedPopUp(context, tripId, driverName, counterPrice)
-                    }
-                } catch (_: Exception) {}
+    fun processNewOffers(context: Context, tripId: String, offers: List<RideOfferEntity>, isDriver: Boolean) {
+        if (!isDriver) {
+            val confirmed = offers.filter { it.serverProjectionConfirmed && it.status == "PENDING" }
+            val newOffers = synchronized(lastKnownOfferIdsByTrip) {
+                val previousIds = lastKnownOfferIdsByTrip.put(tripId, confirmed.map { it.offerId }.toSet())
+                if (previousIds == null) emptyList() else confirmed.filter { it.offerId !in previousIds }
+            }
+            if (newOffers.isNotEmpty()) {
+                showOfferReceivedPopUp(context, tripId, "", 0.0)
+                RideObservability.event(
+                    "notification_offer_observed",
+                    requestId = tripId,
+                    count = newOffers.size,
+                    detail = "ride_offer",
+                )
             }
         }
-        lastKnownOfferCount = offers.size
     }
 
     /**
@@ -692,31 +723,41 @@ object ElysiumNotificationHub {
      */
     fun processNewChatMessages(
         context: Context,
-        messages: List<Any>,
+        messages: List<RideChatMessageEntity>,
         currentUserId: String
     ) {
-        if (messages.size > lastKnownChatCount && messages.isNotEmpty()) {
-            val latest = messages.lastOrNull()
-            if (latest != null) {
-                try {
-                    val senderId = latest.javaClass.getMethod("getSenderId").invoke(latest) as? String ?: ""
-                    if (senderId != currentUserId) {
-                        val senderName = latest.javaClass.getMethod("getSenderName").invoke(latest) as? String ?: "Usuario"
-                        val senderRole = latest.javaClass.getMethod("getSenderRole").invoke(latest) as? String ?: ""
-                        val text = latest.javaClass.getMethod("getTextContent").invoke(latest) as? String
-                        showRideChatMessagePopUp(context, senderName, senderRole, text)
-                    }
-                } catch (_: Exception) {}
+        val tripId = messages.lastOrNull()?.rideRequestId ?: return
+        val previousIds = synchronized(lastKnownChatIdsByTrip) {
+            lastKnownChatIdsByTrip.put(tripId, messages.mapTo(mutableSetOf()) { it.messageId })
+        } ?: return
+        val notifications = messages.filter { message ->
+            RideNotificationPolicy.shouldNotifyChatEvent(message.messageId, previousIds) &&
+                message.senderId != currentUserId &&
+                message.syncState == "SYNCED"
+        }
+        if (currentUserId.isBlank()) return
+        val coordinator = RideNotificationCoordinator(context, currentUserId)
+        notifications.forEach { message ->
+            if (coordinator.notifyNewChatMessage(
+                    tripId = message.rideRequestId,
+                    senderName = message.senderName,
+                    messageText = "",
+                    messageId = message.messageId,
+                )
+            ) {
+                RideObservability.event("notification_chat_observed", detail = "ride_chat")
             }
         }
-        lastKnownChatCount = messages.size
     }
 
     /** Resetear contadores al cambiar de viaje activo */
     fun resetRideCounters() {
-        lastKnownOfferCount = 0
-        lastKnownChatCount = 0
-        lastKnownRideState = ""
+        synchronized(lastKnownOfferIdsByTrip) { lastKnownOfferIdsByTrip.clear() }
+        synchronized(lastKnownChatIdsByTrip) { lastKnownChatIdsByTrip.clear() }
+        synchronized(lastKnownRideStates) {
+            lastKnownRideStates.clear()
+            lastKnownRideVersions.clear()
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -730,7 +771,9 @@ object ElysiumNotificationHub {
         title: String,
         body: String,
         action: String = "OPEN_HOME",
-        category: String? = null
+        category: String? = null,
+        observabilityEvent: String? = null,
+        observabilityDetail: String? = null,
     ) {
         init(context)
 
@@ -738,6 +781,9 @@ object ElysiumNotificationHub {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
+            observabilityEvent?.let { event ->
+                RideObservability.event(event, outcome = "DENIED", detail = "notification_permission_missing")
+            }
             return
         }
 
@@ -769,6 +815,13 @@ object ElysiumNotificationHub {
 
         try {
             NotificationManagerCompat.from(context).notify(id, builder.build())
-        } catch (_: Exception) {}
+            observabilityEvent?.let { event ->
+                RideObservability.event(event, outcome = "SUCCEEDED", detail = observabilityDetail)
+            }
+        } catch (_: Exception) {
+            observabilityEvent?.let { event ->
+                RideObservability.event(event, outcome = "FAILED", detail = "notification_not_allowed")
+            }
+        }
     }
 }

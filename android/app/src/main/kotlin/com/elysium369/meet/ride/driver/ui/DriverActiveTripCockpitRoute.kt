@@ -16,6 +16,7 @@ import com.elysium369.meet.ride.driver.DriverActiveTripViewModel
 import com.elysium369.meet.ride.driver.DriverLocationSample
 import com.elysium369.meet.ride.driver.DriverTripIntent
 import com.elysium369.meet.ride.driver.DriverTripPhase
+import com.elysium369.meet.ride.domain.RideLifecycleTimelineState
 import java.time.Instant
 
 @Composable
@@ -28,6 +29,7 @@ fun DriverActiveTripCockpitRoute(
     currentLongitude: Double? = null,
     currentAccuracy: Float? = null,
     currentLocation: Location? = null,
+    timeline: RideLifecycleTimelineState = RideLifecycleTimelineState(requestId = rideId),
     viewModel: DriverActiveTripViewModel = hiltViewModel(),
     modifier: Modifier = Modifier,
 ) {
@@ -94,6 +96,7 @@ fun DriverActiveTripCockpitRoute(
             }
         },
         onOpenMessages = onOpenMessages,
+        timeline = timeline,
         modifier = modifier.fillMaxSize(),
     )
 }

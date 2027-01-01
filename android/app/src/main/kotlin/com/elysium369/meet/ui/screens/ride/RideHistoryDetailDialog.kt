@@ -68,6 +68,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.elysium369.meet.BuildConfig
 import com.elysium369.meet.data.local.entities.RideRequestEntity
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ride.domain.RideStopSnapshot
 import com.elysium369.meet.ride.map.RideGeoPoint
 import com.elysium369.meet.ride.map.RideMapStateFactory
@@ -426,7 +427,13 @@ fun RideHistoryDetailDialog(
                             Column {
                                 Text("Tarifa acordada", color = MeetColors.textMuted, fontSize = 11.sp)
                                 Text(
-                                    "${ride.finalPrice ?: ride.priceOffer} ${ride.currency}",
+                                    RideFarePresentation.formatFinalOrOffer(
+                                        ride.finalPriceMinor,
+                                        ride.finalPrice,
+                                        ride.priceOfferMinor,
+                                        ride.priceOffer,
+                                        ride.currency,
+                                    ),
                                     color = MeetColors.neonGreen,
                                     fontSize = 22.sp,
                                     fontWeight = FontWeight.Black,

@@ -499,25 +499,27 @@ class VoiceCommandManager(
         val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         if (!matches.isNullOrEmpty()) {
             val partialText = matches[0]
-            VoiceInteractionBus.default.emit(
-                VoiceTranscriptEvent.Partial(
-                    utteranceId = System.currentTimeMillis().toString(),
-                    text = partialText
+            if (partialText.isNotBlank()) {
+                VoiceInteractionBus.default.emit(
+                    VoiceTranscriptEvent.Partial(
+                        utteranceId = System.currentTimeMillis().toString(),
+                        text = partialText
+                    )
                 )
-            )
-            val text = partialText.lowercase().trim()
-            val hasWakeWord = text.contains("elysium") || text.contains("elísium")
-            
-            // Check if wake-word is newly heard to play the beep and wake up early
-            if (hasWakeWord && (System.currentTimeMillis() - lastTriggerTime > 4000L)) {
-                Log.d("VoiceCommand", "Wake word 'Elysium' heard in partial results. Activating listener force.")
-                lastTriggerTime = System.currentTimeMillis()
-                playBeepSound()
-                
-                // Force reset listener to clear the microphone buffer and prepare it with full sensitivity for the command
-                runOnMainThread {
-                    cancelListeningInternal()
-                    startListeningInternal()
+                val text = partialText.lowercase().trim()
+                val hasWakeWord = text.contains("elysium") || text.contains("elísium")
+
+                // Check if wake-word is newly heard to play the beep and wake up early
+                if (hasWakeWord && (System.currentTimeMillis() - lastTriggerTime > 4000L)) {
+                    Log.d("VoiceCommand", "Wake word 'Elysium' heard in partial results. Activating listener force.")
+                    lastTriggerTime = System.currentTimeMillis()
+                    playBeepSound()
+
+                    // Force reset listener to clear the microphone buffer and prepare it with full sensitivity for the command
+                    runOnMainThread {
+                        cancelListeningInternal()
+                        startListeningInternal()
+                    }
                 }
             }
         }

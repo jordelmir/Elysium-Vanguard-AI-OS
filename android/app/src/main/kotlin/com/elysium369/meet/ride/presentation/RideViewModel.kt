@@ -2,7 +2,6 @@ package com.elysium369.meet.ride.presentation
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.elysium369.meet.BuildConfig
@@ -44,6 +43,7 @@ import com.elysium369.meet.ride.domain.RideDriverVehicleSummary
 import com.elysium369.meet.ride.domain.RideFareBidPolicy
 import com.elysium369.meet.ride.domain.RideFareEngine
 import com.elysium369.meet.ride.domain.RideFareMode
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ride.domain.RideGuardianPolicy
 import com.elysium369.meet.ride.domain.RideId
 import com.elysium369.meet.ride.domain.RideIdempotencyKey
@@ -56,6 +56,7 @@ import com.elysium369.meet.ride.domain.RideVerificationEvidencePolicy
 import com.elysium369.meet.ride.domain.RideVerificationPolicy
 import com.elysium369.meet.ride.domain.RideVersion
 import com.elysium369.meet.ride.domain.VerificationFileEvidence
+import com.elysium369.meet.ride.observability.RideObservability
 import com.elysium369.meet.ride.map.RideGeoPoint
 import com.elysium369.meet.ride.presence.RideDriverAvailability
 import com.elysium369.meet.ride.presence.RidePresenceGateway
@@ -346,9 +347,9 @@ class RideViewModel @Inject constructor(
                             approvedAt = now,
                             updatedAt = now,
                         )
-                        Log.i("ElysiumRides", "Pending driver verification upgraded to local pilot access")
+                        RideObservability.event("ride_verification_evaluated", outcome = "SUCCEEDED", detail = "local_pilot_allowed")
                     } else {
-                        Log.w("ElysiumRides", "Driver pilot access withheld: ${evidence.issues.joinToString()}")
+                        RideObservability.event("ride_verification_evaluated", outcome = "REJECTED", count = evidence.issues.size, detail = "evidence_incomplete")
                         _rideVerificationNotice.emit(
                             "Completa nuevamente las evidencias del chofer; una o más fotos no están disponibles.",
                         )
@@ -384,9 +385,9 @@ class RideViewModel @Inject constructor(
                             status = RideVerificationPolicy.PILOT_APPROVED,
                             approvedAt = now,
                         )
-                        Log.i("ElysiumRides", "Pending passenger verification upgraded to local pilot access")
+                        RideObservability.event("ride_verification_evaluated", outcome = "SUCCEEDED", detail = "local_pilot_allowed")
                     } else {
-                        Log.w("ElysiumRides", "Passenger pilot access withheld: ${evidence.issues.joinToString()}")
+                        RideObservability.event("ride_verification_evaluated", outcome = "REJECTED", count = evidence.issues.size, detail = "evidence_incomplete")
                         _rideVerificationNotice.emit(
                             "Completa nuevamente las fotos de identidad; una o más evidencias no están disponibles.",
                         )
@@ -413,7 +414,7 @@ class RideViewModel @Inject constructor(
             rideProjectionOwnerId = null
             _rideProjectionConnectionState.value =
                 RideProjectionConnectionState.AUTHENTICATION_REQUIRED
-            Log.d("ElysiumRides", "Ride projection deferred until authentication")
+            RideObservability.event("projection_refresh", outcome = "REJECTED", detail = "authentication_required")
             return
         }
         rideProjectionOwnerId = ownerId
@@ -426,7 +427,7 @@ class RideViewModel @Inject constructor(
                     _rideProjectionConnectionState.value =
                         RideProjectionConnectionState.LIVE
                 }
-                .retryWhen { error, attempt ->
+                .retryWhen { _, attempt ->
                     if (currentCloudUserId() == null) {
                         _rideProjectionConnectionState.value =
                             RideProjectionConnectionState.AUTHENTICATION_REQUIRED
@@ -435,7 +436,7 @@ class RideViewModel @Inject constructor(
                         val delayMs = RideProjectionSyncPolicy.reconnectDelayMs(attempt)
                         _rideProjectionConnectionState.value =
                             RideProjectionConnectionState.RECOVERING
-                        Log.w("ElysiumRides", "Realtime wake-up interrupted; reconnecting in ${delayMs}ms", error)
+                        RideObservability.event("ride_realtime_reconnect", outcome = "PENDING", count = attempt.toInt().coerceAtLeast(0), detail = "reconnect_scheduled", latencyMs = delayMs)
                         delay(delayMs)
                         _rideProjectionConnectionState.value =
                             RideProjectionConnectionState.CONNECTING
@@ -473,15 +474,15 @@ class RideViewModel @Inject constructor(
     private suspend fun refreshRideProjection() {
         when (val result = rideRemoteProjectionRepository.refreshVisibleRides()) {
             is RideProjectionRefreshResult.Refreshed -> {
-                Log.d("ElysiumRides", "Remote ride projection refreshed: ${result.count}")
+                RideObservability.event("projection_refresh", count = result.count, detail = "refreshed")
             }
             RideProjectionRefreshResult.AuthenticationRequired -> {
                 _rideProjectionConnectionState.value =
                     RideProjectionConnectionState.AUTHENTICATION_REQUIRED
-                Log.d("ElysiumRides", "Ride projection waiting for authenticated session")
+                RideObservability.event("projection_refresh", outcome = "REJECTED", detail = "authentication_required")
             }
             is RideProjectionRefreshResult.Failed -> {
-                Log.w("ElysiumRides", "Ride projection refresh failed: ${result.message}")
+                RideObservability.event("projection_refresh", outcome = "FAILED", detail = "remote_failure")
             }
         }
     }
@@ -505,8 +506,8 @@ class RideViewModel @Inject constructor(
                         put("p_captured_at", Instant.ofEpochMilli(capturedAtEpochMs).toString())
                     },
                 )
-            }.onFailure { error ->
-                Log.w("ElysiumRides", "Liveness evidence pending remote confirmation", error)
+            }.onFailure {
+                RideObservability.event("ride_driver_liveness_sync", outcome = "PENDING", detail = "remote_failure")
                 _rideVerificationNotice.emit(
                     "Presencia validada en el dispositivo; la nube la confirmará al recuperar conexión.",
                 )
@@ -525,7 +526,7 @@ class RideViewModel @Inject constructor(
                     .decodeList<RemoteRideDriverVehicleSummary>()
                     .map(RemoteRideDriverVehicleSummary::toDomain)
             }.onSuccess { _rideDriverVehicles.value = it }
-                .onFailure { Log.w("ElysiumRides", "Vehicle fleet refresh failed", it) }
+                .onFailure { RideObservability.event("ride_driver_vehicle_refresh", outcome = "FAILED", detail = "remote_failure") }
         }
     }
 
@@ -605,9 +606,9 @@ class RideViewModel @Inject constructor(
             }
             seenCountPollingJob = viewModelScope.launch(Dispatchers.IO) {
                 while (isActive) {
-                    exposureGateway.countSeenDrivers(request.requestId)
-                        .onSuccess { count ->
-                            _seenDriversCount.value = count
+                    exposureGateway.countActiveViewers(request.requestId)
+                        .onSuccess { response ->
+                            _seenDriversCount.value = response.count.coerceAtLeast(0)
                         }
                     delay(5_000)
                 }
@@ -697,8 +698,8 @@ class RideViewModel @Inject constructor(
                     ),
                 )
             }
-        }.onFailure { error ->
-            Log.w("ElysiumRides", "Ride chat sync deferred", error)
+        }.onFailure {
+            RideObservability.event("ride_chat_sync", outcome = "PENDING", detail = "network_unavailable")
         }
     }
 
@@ -791,7 +792,7 @@ class RideViewModel @Inject constructor(
 
             val userId = SupabaseManager.client.auth.currentUserOrNull()?.id
             if (userId == null) {
-                Log.w("RideViewModel", "Road report retained locally; authenticated sync unavailable")
+                RideObservability.event("ride_road_report_sync", outcome = "PENDING", requestId = tripId, detail = "retained_locally")
                 return@launch
             }
             val isoExpiry = Instant.ofEpochMilli(incident.expiresAtEpochMs).toString()
@@ -812,8 +813,8 @@ class RideViewModel @Inject constructor(
             )
             runCatching {
                 SupabaseManager.client.postgrest["ride_road_incidents"].insert(remoteReport)
-            }.onFailure { error ->
-                Log.w("RideViewModel", "Road report retained locally; cloud sync unavailable", error)
+            }.onFailure {
+                RideObservability.event("ride_road_report_sync", outcome = "PENDING", requestId = tripId, detail = "network_unavailable")
             }
         }
     }
@@ -857,7 +858,7 @@ class RideViewModel @Inject constructor(
                     ),
                 )
             }.onFailure {
-                Log.d("RideViewModel", "Speed telemetry retained locally; cloud trip not synchronized")
+                RideObservability.event("ride_speed_observation_sync", outcome = "PENDING", requestId = tripId, detail = "retained_locally")
             }
         }
     }
@@ -1036,7 +1037,7 @@ class RideViewModel @Inject constructor(
                 destLatitude = destLat,
                 destLongitude = destLng,
                 destAddress = destAddr,
-                priceOffer = offeredFareMinor.toDouble(),
+                priceOffer = RideFarePresentation.majorUnitsFromMinor(offeredFareMinor, currency) ?: 0.0,
                 priceOfferMinor = offeredFareMinor,
                 currency = currency,
                 estimatedDistanceKm = estDistance,
@@ -1047,7 +1048,7 @@ class RideViewModel @Inject constructor(
                 distanceRateMinorPerKm = meteredQuote?.distanceRateMinorPerKm ?: 0L,
                 timeRateMinorPerMinute = meteredQuote?.timeRateMinorPerMinute ?: 0L,
                 estimatedFareMinor = offeredFareMinor,
-                fareRateCardVersion = meteredQuote?.rateCardVersion ?: 1L,
+                fareRateCardVersion = meteredQuote?.rateCardVersion ?: RideFareEngine.COSTA_RICA_RATE_CARD_VERSION,
                 allowsInTripStops = RideFareEngine.allowsStopsDuringTrip(fareMode),
                 fareBreakdownJson = breakdown,
                 status = "OPEN",
@@ -1081,7 +1082,7 @@ class RideViewModel @Inject constructor(
                     timeRateMinorPerMinute = meteredQuote?.timeRateMinorPerMinute ?: 0L,
                     estimatedDistanceMeters = estimatedDistanceMeters,
                     estimatedDurationSeconds = estimatedDurationSeconds,
-                    fareRateCardVersion = meteredQuote?.rateCardVersion ?: 1L,
+                    fareRateCardVersion = meteredQuote?.rateCardVersion ?: RideFareEngine.COSTA_RICA_RATE_CARD_VERSION,
                     allowsInTripStops = RideFareEngine.allowsStopsDuringTrip(fareMode),
                 ),
             )
@@ -1153,7 +1154,7 @@ class RideViewModel @Inject constructor(
             }
             val counterPriceMinor = rideFareToMinorUnits(counterPrice, currency)
             val fareMinor = RideFareBidPolicy.normalizeMinor(counterPriceMinor, currency)
-            val normalizedPrice = counterPrice
+            val normalizedPrice = RideFarePresentation.majorUnitsFromMinor(fareMinor, currency) ?: counterPrice
             val offerId = UUID.randomUUID().toString()
             val offer = RideOfferEntity(
                 offerId = offerId,
@@ -1165,6 +1166,7 @@ class RideViewModel @Inject constructor(
                 driverTotalTrips = driverTotalTrips,
                 vehicleDescription = vehicleDesc,
                 counterPrice = normalizedPrice,
+                counterPriceMinor = fareMinor,
                 currency = currency,
                 estimatedArrivalMin = estArrivalMin,
                 driverLatitude = driverLat,
@@ -1709,7 +1711,7 @@ class RideViewModel @Inject constructor(
                 throw cancelled
             } catch (error: Exception) {
                 destination.delete()
-                Log.e("RideViewModel", "Failed to persist ride chat image", error)
+                RideObservability.event("ride_chat_media_failure", outcome = "FAILED", requestId = requestId, detail = "local_write_failure")
             }
         }
     }
@@ -1756,10 +1758,11 @@ class RideViewModel @Inject constructor(
             }
             recordingStartTime = System.currentTimeMillis()
             _isRecordingAudio.value = true
+            RideObservability.event("ride_audio_recording", outcome = "STARTED", detail = "recording_started")
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            Log.e("RideViewModel", "Failed to start audio recording", e)
+            RideObservability.event("ride_audio_recording", outcome = "FAILED", detail = "recording_start_failed")
             _isRecordingAudio.value = false
         }
     }
@@ -1809,7 +1812,7 @@ class RideViewModel @Inject constructor(
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            Log.e("RideViewModel", "Failed to stop audio recording", e)
+            RideObservability.event("ride_audio_recording", outcome = "FAILED", detail = "recording_stop_failed")
             _isRecordingAudio.value = false
         }
     }
@@ -1835,7 +1838,7 @@ class RideViewModel @Inject constructor(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
-                Log.e("RideViewModel", "MediaPlayer failed", e)
+                RideObservability.event("ride_audio_playback", outcome = "FAILED", detail = "playback_failed")
                 _isPlayingAudio.value = null
             }
         }
@@ -1890,7 +1893,7 @@ class RideViewModel @Inject constructor(
             intent.flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
             context.startActivity(intent)
         } catch (e: Exception) {
-            Log.e("RideViewModel", "WhatsApp share failed", e)
+            RideObservability.event("ride_location_share", outcome = "FAILED", detail = "share_failed")
         }
     }
 
@@ -2027,7 +2030,7 @@ class RideViewModel @Inject constructor(
                 nowEpochMs = now,
             )
             if (!evidence.isReady) {
-                Log.w("ElysiumRides", "Driver verification rejected as incomplete: ${evidence.issues.joinToString()}")
+                RideObservability.event("ride_verification_evaluated", outcome = "REJECTED", count = evidence.issues.size, detail = "evidence_incomplete")
                 _rideVerificationNotice.emit(
                     "No se pudo habilitar el acceso: verifica los datos y vuelve a capturar cualquier foto faltante.",
                 )
@@ -2069,7 +2072,7 @@ class RideViewModel @Inject constructor(
             _rideVerificationNotice.emit(
                 "Expediente guardado y enviado a revisión. El modo chofer seguirá bloqueado hasta la aprobación remota.",
             )
-            Log.i("ElysiumRides", "Driver verification submitted; status=${verificationDecision.status}")
+            RideObservability.event("ride_verification_submitted", outcome = "PENDING", detail = "review_pending")
         }
     }
 
@@ -2218,7 +2221,7 @@ class RideViewModel @Inject constructor(
                 nowEpochMs = now,
             )
             if (!evidence.isReady) {
-                Log.w("ElysiumRides", "Passenger verification rejected as incomplete: ${evidence.issues.joinToString()}")
+                RideObservability.event("ride_verification_evaluated", outcome = "REJECTED", count = evidence.issues.size, detail = "evidence_incomplete")
                 _rideVerificationNotice.emit(
                     "No se pudo habilitar el acceso: verifica tus datos y vuelve a capturar las tres fotos.",
                 )
@@ -2259,13 +2262,13 @@ class RideViewModel @Inject constructor(
                         ),
                     )
                 }.onFailure {
-                    Log.w("ElysiumTrustCenter", "Passenger review submission unavailable", it)
+                    RideObservability.event("ride_verification_submitted", outcome = "PENDING", detail = "network_unavailable")
                     _rideVerificationNotice.emit(
                         "Registro local guardado; la revisión remota está pendiente de sincronización.",
                     )
                 }
             }
-            Log.i("ElysiumRides", "Passenger verification submitted; status=${verificationDecision.status}")
+            RideObservability.event("ride_verification_submitted", outcome = "PENDING", detail = "review_pending")
         }
     }
 

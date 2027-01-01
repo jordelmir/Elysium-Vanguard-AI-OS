@@ -5627,6 +5627,16 @@ object AppModule {
         }
     }
 
+    // Rides offer notifications may only be emitted after a remote projection
+    // has confirmed the offer. Local queued offers keep the default false.
+    val MIGRATION_91_92 = object : Migration(91, 92) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "ALTER TABLE `ride_offers` ADD COLUMN `serverProjectionConfirmed` INTEGER NOT NULL DEFAULT 0",
+            )
+        }
+    }
+
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): MeetDatabase {
@@ -5705,6 +5715,7 @@ object AppModule {
             MIGRATION_88_89,
             MIGRATION_89_90,
             MIGRATION_90_91,
+            MIGRATION_91_92,
         )
         .addCallback(object : RoomDatabase.Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {

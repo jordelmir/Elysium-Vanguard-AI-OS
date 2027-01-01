@@ -34,10 +34,12 @@ import com.elysium369.meet.BuildConfig
 import com.elysium369.meet.data.local.entities.RideRequestEntity
 import com.elysium369.meet.ride.data.remote.RideDispatchGateway
 import com.elysium369.meet.ride.domain.RideDispatchExpiryPolicy
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ride.domain.RideFareMode
 import com.elysium369.meet.ride.domain.RidePassengerPreferences
 import com.elysium369.meet.ride.domain.RideStopSnapshot
 import com.elysium369.meet.ui.screens.calculateDistance
+import com.elysium369.meet.ui.screens.DriverBiddingDialog
 import com.elysium369.meet.ui.ObdViewModel
 import com.elysium369.meet.ui.theme.MeetColors
 import java.util.Locale
@@ -98,6 +100,7 @@ fun RideCenterScreen(
     }
     var dispatchMessage by remember(myDriverId) { mutableStateOf<String?>(null) }
     var clockMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var biddingRide by remember { mutableStateOf<RideRequestEntity?>(null) }
 
     fun queueDriverDecisions(rides: List<RideRequestEntity>, action: String) {
         if (rides.isEmpty()) return
@@ -423,6 +426,7 @@ fun RideCenterScreen(
                             onSelect = {
                                 viewModel.claimRideFirstCome(ride.requestId)
                             },
+                            onCounterOffer = { biddingRide = ride },
                             onDismiss = { queueDriverDecisions(listOf(ride), "DISMISS") },
                             onReject = { queueDriverDecisions(listOf(ride), "REJECT") },
                         )
@@ -430,6 +434,14 @@ fun RideCenterScreen(
                 }
             }
         }
+    }
+
+    biddingRide?.let { ride ->
+        DriverBiddingDialog(
+            ride = ride,
+            viewModel = viewModel,
+            onDismiss = { biddingRide = null },
+        )
     }
 }
 
@@ -440,6 +452,7 @@ private fun RideCenterCard(
     isOwnRequest: Boolean = false,
     isPending: Boolean = false,
     onSelect: () -> Unit,
+    onCounterOffer: () -> Unit,
     onDismiss: () -> Unit,
     onReject: () -> Unit,
 ) {
@@ -455,6 +468,15 @@ private fun RideCenterCard(
     val isOpenBid = ride.fareMode == RideFareMode.OPEN_BID.name
     val fareModeLabel = if (isOpenBid) "Poné Tu Precio" else "Tiempo + Distancia"
     val fareModeBadgeColor = MeetColors.cyberCyan
+    val fareMinor = remember(ride.priceOfferMinor, ride.priceOffer, ride.currency) {
+        RideFarePresentation.storedFareMinor(ride.priceOfferMinor, ride.priceOffer, ride.currency)
+    }
+    val fareText = remember(fareMinor, ride.currency) {
+        fareMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) } ?: "Importe no disponible"
+    }
+    val driverEarnings = remember(fareMinor, ride.currency) {
+        fareMinor?.let { RideFarePresentation.estimateDriverEarnings(it, ride.currency) }
+    }
 
     val distanceToPickup = remember(currentGps, ride) {
         currentGps?.let {
@@ -565,18 +587,32 @@ private fun RideCenterCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // ── Row 2: Price (large, centered) + honest €/km / ₡/km profitability badge
+            // ── Row 2: Honest fare + commission estimate + driver /km profitability badge
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    text = "${ride.currency} ${ride.priceOffer.toInt()}",
+                    text = if (isOpenBid) "Oferta total del pasajero" else "Total estimado · tiempo + distancia",
+                    color = MeetColors.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = fareText,
                     color = Color.White,
                     fontSize = 28.sp,
                     fontWeight = FontWeight.Black,
                     textAlign = TextAlign.Center,
                 )
+                if (!isOpenBid) {
+                    Text(
+                        "El total final se valida con el tiempo y la distancia reales.",
+                        color = MeetColors.textMuted,
+                        fontSize = 10.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 if (farePerKmText != null) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Surface(
@@ -590,6 +626,33 @@ private fun RideCenterCard(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            driverEarnings?.let { estimate ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    color = MeetColors.neonGreen.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Ingreso estimado tras comisión", color = MeetColors.neonGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                RideFarePresentation.formatMinor(estimate.netAfterPlatformCommissionMinor, ride.currency),
+                                color = MeetColors.neonGreen,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Black,
+                            )
+                        }
+                        Text(
+                            "Comisión estimada 5% · antes de combustible y otros costos.",
+                            color = MeetColors.textMuted,
+                            fontSize = 9.sp,
                         )
                     }
                 }
@@ -702,7 +765,7 @@ private fun RideCenterCard(
                     )
                     if (distanceToPickup != null) {
                         Text(
-                            text = "${String.format(java.util.Locale.US, "%.1f", distanceToPickup)} km · ~${(distanceToPickup / 30 * 60).toInt()} min",
+                            text = "${String.format(java.util.Locale.US, "%.1f", distanceToPickup)} km en línea recta",
                             color = MeetColors.neonGreen,
                             fontSize = 11.sp,
                         )
@@ -830,85 +893,60 @@ private fun RideCenterCard(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // ── Row 5: Quick price chips (for OPEN_BID)
-            if (isOpenBid && ride.priceOffer > 0) {
-                val base = ride.priceOffer.toInt()
-                val quickPrices = listOf(
-                    base,
-                    (base * 1.05).toInt(),
-                    (base * 1.10).toInt(),
-                    (base * 1.15).toInt(),
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    quickPrices.forEachIndexed { index, price ->
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onSelect() },
-                            color = if (index == 0) MeetColors.cyberCyan.copy(alpha = 0.15f) else MeetColors.cardBackground,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (index == 0) MeetColors.cyberCyan else MeetColors.borderSubtle,
-                            ),
-                        ) {
-                            Text(
-                                text = "${ride.currency} $price",
-                                color = if (index == 0) MeetColors.cyberCyan else MeetColors.textSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(vertical = 8.dp),
-                            )
+            // ── Row 6: actions match the selected pricing mode.
+            if (isOpenBid) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onCounterOffer,
+                        enabled = !isPending,
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                        border = BorderStroke(1.dp, MeetColors.cyberCyan),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                    ) {
+                        Text("CONTRAOFERTAR", color = MeetColors.cyberCyan, fontWeight = FontWeight.Black, fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = onSelect,
+                        enabled = !isPending,
+                        modifier = Modifier.weight(1.3f).heightIn(min = 52.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MeetColors.cyberCyan,
+                            contentColor = Color.Black,
+                            disabledContainerColor = MeetColors.cyberCyan.copy(alpha = 0.4f),
+                            disabledContentColor = Color.Black.copy(alpha = 0.6f),
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                    ) {
+                        if (isPending) {
+                            CircularProgressIndicator(Modifier.size(17.dp), color = Color.Black, strokeWidth = 2.dp)
+                        } else {
+                            Text("ACEPTAR · $fareText", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 11.sp, maxLines = 2)
                         }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(12.dp))
-            }
-
-            // ── Row 6: CTA Button
-            Button(
-                onClick = onSelect,
-                enabled = !isPending,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MeetColors.cyberCyan,
-                    contentColor = Color.Black,
-                    disabledContainerColor = MeetColors.cyberCyan.copy(alpha = 0.4f),
-                    disabledContentColor = Color.Black.copy(alpha = 0.6f),
-                ),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(vertical = 14.dp),
-            ) {
-                if (isPending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        color = Color.Black,
-                        strokeWidth = 2.dp,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "CONFIRMANDO…",
-                        color = Color.Black,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 14.sp,
-                    )
-                } else {
-                    Text(
-                        text = if (isOpenBid) {
-                            "Aceptar por ${ride.currency} ${ride.priceOffer.toInt()} 🚕"
-                        } else {
-                            "Enviar oferta"
-                        },
-                        color = Color.Black,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 15.sp,
-                    )
+            } else {
+                Button(
+                    onClick = onSelect,
+                    enabled = !isPending,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MeetColors.cyberCyan,
+                        contentColor = Color.Black,
+                        disabledContainerColor = MeetColors.cyberCyan.copy(alpha = 0.4f),
+                        disabledContentColor = Color.Black.copy(alpha = 0.6f),
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(vertical = 14.dp),
+                ) {
+                    if (isPending) {
+                        CircularProgressIndicator(Modifier.size(18.dp), color = Color.Black, strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("CONFIRMANDO…", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                    } else {
+                        Text("ACEPTAR SERVICIO · $fareText ESTIMADOS", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                    }
                 }
             }
 

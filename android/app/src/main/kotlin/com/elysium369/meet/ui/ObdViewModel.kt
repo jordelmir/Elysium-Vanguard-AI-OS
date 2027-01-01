@@ -46,6 +46,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import com.elysium369.meet.core.alerts.AlertManager
@@ -61,10 +62,14 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.util.Calendar
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import com.elysium369.meet.data.local.entities.DtcDefinitionEntity
 import com.elysium369.meet.data.local.entities.DtcEventEntity
 import androidx.work.Constraints
@@ -81,14 +86,19 @@ import com.elysium369.meet.core.obd.PredictiveTelemetryEstimator
 import com.elysium369.meet.BuildConfig
 import com.elysium369.meet.ride.domain.RideCancellationPolicy
 import com.elysium369.meet.ride.observability.RideObservability
+import com.elysium369.meet.ride.observability.RideTelemetryEventType
 import com.elysium369.meet.ride.reputation.RideReputationGateway
 import com.elysium369.meet.ride.domain.RideCancellationReason
 import com.elysium369.meet.ride.domain.RideActorRole
 import com.elysium369.meet.ride.domain.RideArrivalPolicy
 import com.elysium369.meet.ride.domain.RideDriverVehicleSummary
 import com.elysium369.meet.ride.domain.RideFareBidPolicy
+import com.elysium369.meet.ride.domain.RideLifecycleTimelineState
+import com.elysium369.meet.ride.domain.RideRequestViewerCountState
+import com.elysium369.meet.ride.domain.RideTimelineEventProjection
 import com.elysium369.meet.ride.domain.RideFareEngine
 import com.elysium369.meet.ride.domain.RideFareMode
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ride.domain.RideShareCategory
 import com.elysium369.meet.ride.domain.RideGuardianPolicy
 import com.elysium369.meet.ride.domain.RideSafetySignalType
@@ -105,12 +115,18 @@ import com.elysium369.meet.ride.domain.RideIdempotencyKey
 import com.elysium369.meet.ride.domain.RidePayloadVersion
 import com.elysium369.meet.ride.domain.RideVersion
 import com.elysium369.meet.ride.domain.RidePassengerPreferences
+import com.elysium369.meet.ride.domain.RideBookingAssistantAction
+import com.elysium369.meet.ride.domain.RideBookingAssistantFeedback
+import com.elysium369.meet.ride.domain.RideRequestSubmissionResult
+import com.elysium369.meet.ride.domain.RideBookingAssistantState
+import com.elysium369.meet.ride.domain.RideBookingAssistantStep
 import com.elysium369.meet.ride.data.RideCommandEnqueueResult
 import com.elysium369.meet.ride.data.RideCommandRepository
 import com.elysium369.meet.ride.data.RideProjectionRefreshResult
 import com.elysium369.meet.ride.data.RideProjectionConnectionState
 import com.elysium369.meet.ride.data.RideProjectionSyncPolicy
 import com.elysium369.meet.ride.data.RideRemoteProjectionRepository
+import com.elysium369.meet.ride.dispatch.RideExposureGateway
 import com.elysium369.meet.ride.data.remote.RideCommandPayload
 import com.elysium369.meet.ride.map.RideGeoPoint
 import com.elysium369.meet.ride.data.remote.RideDriverPilotEnrollment
@@ -504,6 +520,7 @@ class ObdViewModel @Inject constructor(
     private val chatDao: com.elysium369.meet.data.local.dao.ChatDao,
     private val rideCommandRepository: RideCommandRepository,
     private val rideRemoteProjectionRepository: RideRemoteProjectionRepository,
+    private val rideExposureGateway: RideExposureGateway,
     private val rideReputationGateway: RideReputationGateway,
     private val activePrincipalKernel: ActivePrincipalKernel,
     private val activeVehicleKernel: ActiveVehicleKernel,
@@ -8477,6 +8494,11 @@ class ObdViewModel @Inject constructor(
         val timestamp: Long = 0L
     )
 
+    data class GpsLocationUpdate(
+        val revision: Long = 0L,
+        val location: GpsLocationInfo? = null,
+    )
+
     private val countryPrefixMap = mapOf(
         "CR" to "+506", "MX" to "+52", "CO" to "+57", "AR" to "+54",
         "CL" to "+56", "PE" to "+51", "EC" to "+593", "PA" to "+507",
@@ -8487,14 +8509,18 @@ class ObdViewModel @Inject constructor(
 
     private val _currentGpsLocation = MutableStateFlow<GpsLocationInfo?>(null)
     val currentGpsLocation: StateFlow<GpsLocationInfo?> = _currentGpsLocation.asStateFlow()
+    private val gpsLocationRevision = AtomicLong(0L)
+    private val _currentGpsLocationUpdate = MutableStateFlow(GpsLocationUpdate())
+    val currentGpsLocationUpdate: StateFlow<GpsLocationUpdate> = _currentGpsLocationUpdate.asStateFlow()
 
     /** Trigger GPS detection, geocoding and dialing prefix detection using high-accuracy FusedLocationProviderClient */
     fun detectCurrentLocation(context: Context) {
+        RideObservability.event("gps_capture_started")
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
                     androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    Log.w("ObdViewModel", "GPS permissions not granted")
+                    RideObservability.event("gps_capture_result", outcome = "DENIED", detail = "permission_missing")
                     return@launch
                 }
 
@@ -8504,23 +8530,34 @@ class ObdViewModel @Inject constructor(
                 fusedLocationClient.lastLocation.addOnSuccessListener { location: android.location.Location? ->
                     val ageMs = location?.let { System.currentTimeMillis() - it.time }
                     if (location != null && location.accuracy in 0f..30f && ageMs != null && ageMs in 0L..30_000L) {
+                        RideObservability.event("gps_capture_result", outcome = "SUCCEEDED", detail = "location_fix_received")
                         resolveLocationDetails(context, location)
                     } else {
+                        val reason = when {
+                            location == null -> "last_location_unavailable"
+                            location.accuracy !in 0f..30f -> "location_accuracy_rejected"
+                            else -> "location_stale"
+                        }
+                        RideObservability.event("gps_capture_result", outcome = "PENDING", detail = reason)
                         // Si es nula o imprecisa, forzar una actualización fresca de alta precisión
                         requestFreshLocation(context, fusedLocationClient)
                     }
                 }.addOnFailureListener {
+                    RideObservability.event("gps_capture_result", outcome = "FAILED", detail = "provider_error")
                     requestFreshLocation(context, fusedLocationClient)
                 }
             } catch (e: Exception) {
-                Log.e("ObdViewModel", "Error starting FusedLocation check", e)
+                RideObservability.event("gps_capture_result", outcome = "FAILED", detail = "provider_error")
             }
         }
     }
 
     private fun requestFreshLocation(context: Context, client: com.google.android.gms.location.FusedLocationProviderClient) {
         try {
-            if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+            if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                RideObservability.event("gps_capture_result", outcome = "DENIED", detail = "fine_permission_required")
+                return
+            }
 
             val locationRequest = com.google.android.gms.location.LocationRequest.Builder(
                 com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY,
@@ -8531,22 +8568,47 @@ class ObdViewModel @Inject constructor(
                 setMaxUpdates(1)
             }.build()
 
-            client.requestLocationUpdates(locationRequest, object : com.google.android.gms.location.LocationCallback() {
+            val callback = object : com.google.android.gms.location.LocationCallback() {
                 override fun onLocationResult(locationResult: com.google.android.gms.location.LocationResult) {
                     val location = locationResult.lastLocation
                     val ageMs = location?.let { System.currentTimeMillis() - it.time }
                     if (location != null && location.accuracy > 0f && location.accuracy <= 100f && ageMs != null && ageMs in 0L..30_000L) {
+                        RideObservability.event("gps_capture_result", outcome = "SUCCEEDED", detail = "location_fix_received")
                         resolveLocationDetails(context, location)
+                    } else {
+                        val reason = when {
+                            location == null -> "last_location_unavailable"
+                            location.accuracy <= 0f || location.accuracy > 100f -> "location_accuracy_rejected"
+                            else -> "location_stale"
+                        }
+                        RideObservability.event("gps_capture_result", outcome = "FAILED", detail = reason)
                     }
+                    client.removeLocationUpdates(this)
                 }
-            }, android.os.Looper.getMainLooper())
+            }
+            client.requestLocationUpdates(locationRequest, callback, android.os.Looper.getMainLooper())
+                .addOnFailureListener {
+                    RideObservability.event("gps_capture_result", outcome = "FAILED", detail = "provider_error")
+                }
         } catch (e: Exception) {
-            Log.e("ObdViewModel", "Error requesting fresh high-accuracy location", e)
+            RideObservability.event("gps_capture_result", outcome = "FAILED", detail = "provider_error")
         }
     }
 
     private fun resolveLocationDetails(context: Context, location: android.location.Location) {
         viewModelScope.launch(Dispatchers.IO) {
+            val baseInfo = GpsLocationInfo(
+                latitude = location.latitude,
+                longitude = location.longitude,
+                addressName = "Ubicación GPS detectada",
+                countryCode = "",
+                dialingPrefix = "+506",
+                accuracy = location.accuracy,
+                speed = location.speed,
+                bearing = location.bearing,
+                timestamp = location.time,
+            )
+            publishCurrentGpsLocation(baseInfo)
             try {
                 val geocoder = android.location.Geocoder(context, java.util.Locale.getDefault())
                 val addresses = geocoder.getFromLocation(location.latitude, location.longitude, 1)
@@ -8555,7 +8617,7 @@ class ObdViewModel @Inject constructor(
                 val addressLine = address?.getAddressLine(0) ?: "Ubicación GPS detectada"
                 val prefix = countryPrefixMap[countryCode.uppercase()] ?: "+506"
 
-                _currentGpsLocation.value = GpsLocationInfo(
+                val info = GpsLocationInfo(
                     latitude = location.latitude,
                     longitude = location.longitude,
                     addressName = addressLine,
@@ -8566,21 +8628,33 @@ class ObdViewModel @Inject constructor(
                     bearing = location.bearing,
                     timestamp = location.time
                 )
+                publishCurrentGpsLocation(info)
+                RideObservability.event("gps_geocoder", outcome = "SUCCEEDED", detail = "gps_label")
             } catch (e: Exception) {
-                Log.e("ObdViewModel", "Geocoder address look up failed", e)
-                _currentGpsLocation.value = GpsLocationInfo(
-                    latitude = location.latitude,
-                    longitude = location.longitude,
-                    addressName = "Ubicación GPS detectada",
-                    countryCode = "",
-                    dialingPrefix = "+506",
-                    accuracy = location.accuracy,
-                    speed = location.speed,
-                    bearing = location.bearing,
-                    timestamp = location.time
-                )
+                RideObservability.event("gps_geocoder", outcome = "FAILED", detail = "geocoder_failed")
             }
         }
+    }
+
+    private fun publishCurrentGpsLocation(location: GpsLocationInfo) {
+        _currentGpsLocation.value = location
+        val ageMs = (System.currentTimeMillis() - location.timestamp).coerceAtLeast(0L)
+        val revision = gpsLocationRevision.incrementAndGet()
+        _currentGpsLocationUpdate.value = GpsLocationUpdate(revision, location)
+        val accuracyBand = when {
+            location.accuracy <= 5f -> "accuracy_0_5m"
+            location.accuracy <= 15f -> "accuracy_5_15m"
+            location.accuracy <= 100f -> "accuracy_15_100m"
+            else -> "accuracy_over_100m"
+        }
+        val ageBand = when {
+            ageMs <= 30_000L -> "age_under_30s"
+            ageMs <= 60_000L -> "age_30_60s"
+            else -> "age_over_60s"
+        }
+        RideObservability.event("gps_location_fix", outcome = "SUCCEEDED", count = revision.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), detail = "location_fix_received")
+        RideObservability.event("gps_fix_accuracy", detail = accuracyBand)
+        RideObservability.event("gps_fix_age", latencyMs = ageMs, detail = ageBand)
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -8616,11 +8690,239 @@ class ObdViewModel @Inject constructor(
     val rideRequests = rideDao.getAllRequestsFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val rideBookingAssistantActionChannel = Channel<RideBookingAssistantAction>(Channel.BUFFERED)
+    val rideBookingAssistantActions: Flow<RideBookingAssistantAction> =
+        rideBookingAssistantActionChannel.receiveAsFlow()
+
+    private val _rideBookingAssistantFeedback = MutableSharedFlow<RideBookingAssistantFeedback>(extraBufferCapacity = 16)
+    val rideBookingAssistantFeedback: SharedFlow<RideBookingAssistantFeedback> =
+        _rideBookingAssistantFeedback.asSharedFlow()
+
+    private val _rideBookingAssistantState = MutableStateFlow(RideBookingAssistantState())
+    val rideBookingAssistantState: StateFlow<RideBookingAssistantState> =
+        _rideBookingAssistantState.asStateFlow()
+
+    fun sendRideBookingAssistantAction(action: RideBookingAssistantAction) {
+        rideBookingAssistantActionChannel.trySend(action)
+    }
+
+    fun reportRideBookingAssistantFeedback(feedback: RideBookingAssistantFeedback) {
+        _rideBookingAssistantFeedback.tryEmit(feedback)
+    }
+
+    fun setRideBookingAssistantStep(
+        step: RideBookingAssistantStep,
+        summaryReady: Boolean = false,
+        submittedAtEpochMs: Long? = null,
+        submittedRequestId: String? = null,
+    ) {
+        val activeLifecycle = step in setOf(
+            RideBookingAssistantStep.WAITING_FOR_SERVER,
+            RideBookingAssistantStep.WAITING_FOR_DRIVER,
+            RideBookingAssistantStep.DRIVER_ASSIGNED,
+            RideBookingAssistantStep.DRIVER_EN_ROUTE,
+            RideBookingAssistantStep.DRIVER_ARRIVED,
+            RideBookingAssistantStep.PASSENGER_ONBOARD,
+            RideBookingAssistantStep.IN_PROGRESS,
+            RideBookingAssistantStep.COMPLETED,
+        )
+        _rideBookingAssistantState.value = RideBookingAssistantState(
+            step = step,
+            summaryReady = summaryReady && step == RideBookingAssistantStep.CONFIRMING_REQUEST,
+            submittedAtEpochMs = when {
+                !activeLifecycle -> 0L
+                submittedAtEpochMs != null -> submittedAtEpochMs
+                else -> _rideBookingAssistantState.value.submittedAtEpochMs
+            },
+            submittedRequestId = when {
+                !activeLifecycle -> null
+                submittedRequestId != null -> submittedRequestId
+                else -> _rideBookingAssistantState.value.submittedRequestId
+            },
+        )
+    }
+
     val openRideRequests = rideDao.getOpenRequestsFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _activeRideRequest = MutableStateFlow<RideRequestEntity?>(null)
     val activeRideRequest: StateFlow<RideRequestEntity?> = _activeRideRequest.asStateFlow()
+
+    private val _rideRequestViewerCount = MutableStateFlow(RideRequestViewerCountState())
+    val rideRequestViewerCount: StateFlow<RideRequestViewerCountState> =
+        _rideRequestViewerCount.asStateFlow()
+    private var rideRequestViewerCountJob: Job? = null
+    private var rideRequestViewerCountId: String? = null
+
+    private val _rideLifecycleTimeline = MutableStateFlow(RideLifecycleTimelineState())
+    val rideLifecycleTimeline: StateFlow<RideLifecycleTimelineState> =
+        _rideLifecycleTimeline.asStateFlow()
+    private var rideLifecycleTimelineJob: Job? = null
+    private var rideLifecycleTimelineId: String? = null
+
+    /** The server returns only distinct drivers with an unexpired visible-card lease. */
+    fun observeRideRequestViewerCount(request: RideRequestEntity) {
+        val state = request.serverState?.uppercase()
+        val isSearchActive = request.serverVersion > 0L &&
+            state in setOf("SEARCHING", "OFFERED") &&
+            request.assignedDriverId.isNullOrBlank()
+        if (!isSearchActive) {
+            stopRideRequestViewerCountSync(request.requestId)
+            return
+        }
+        if (rideRequestViewerCountId == request.requestId && rideRequestViewerCountJob?.isActive == true) return
+
+        stopRideRequestViewerCountSync()
+        rideRequestViewerCountId = request.requestId
+        _rideRequestViewerCount.value = RideRequestViewerCountState(requestId = request.requestId)
+        rideRequestViewerCountJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val response = rideExposureGateway.countActiveViewers(request.requestId)
+                if (rideRequestViewerCountId != request.requestId) return@launch
+                response.onSuccess { count ->
+                    val sampledAt = runCatching {
+                        java.time.Instant.parse(count.sampledAt).toEpochMilli()
+                    }.getOrNull()
+                    if (sampledAt == null || count.count < 0) {
+                        _rideRequestViewerCount.value = RideRequestViewerCountState(
+                            requestId = request.requestId,
+                            unavailable = true,
+                        )
+                        RideObservability.event(
+                            "ride_viewer_count_sync",
+                            outcome = "UNAVAILABLE",
+                            requestId = request.requestId,
+                            detail = "invalid_server_sample",
+                        )
+                    } else {
+                        _rideRequestViewerCount.value = RideRequestViewerCountState(
+                            requestId = request.requestId,
+                            count = count.count,
+                            sampledAtEpochMs = sampledAt,
+                            leaseSeconds = count.leaseSeconds,
+                        )
+                        RideObservability.event(
+                            "ride_viewer_count_sync",
+                            outcome = "SUCCEEDED",
+                            requestId = request.requestId,
+                            count = count.count,
+                            detail = "live_viewer",
+                        )
+                    }
+                }.onFailure {
+                    _rideRequestViewerCount.value = RideRequestViewerCountState(
+                        requestId = request.requestId,
+                        unavailable = true,
+                    )
+                    RideObservability.event(
+                        "ride_viewer_count_sync",
+                        outcome = "UNAVAILABLE",
+                        requestId = request.requestId,
+                        detail = "rpc_failure",
+                    )
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    fun stopRideRequestViewerCountSync(requestId: String? = null) {
+        if (requestId != null && requestId != rideRequestViewerCountId) return
+        rideRequestViewerCountJob?.cancel()
+        rideRequestViewerCountJob = null
+        rideRequestViewerCountId = null
+        _rideRequestViewerCount.value = RideRequestViewerCountState()
+    }
+
+    suspend fun heartbeatRideRequestViewer(requestId: String): Boolean {
+        if (requestId.isBlank()) return false
+        val result = rideExposureGateway.heartbeatVisibleRequest(requestId)
+        val succeeded = result.getOrDefault(false)
+        RideObservability.event(
+            "ride_viewer_heartbeat",
+            outcome = if (succeeded) "SUCCEEDED" else "UNAVAILABLE",
+            requestId = requestId,
+            detail = if (succeeded) "visible_card" else "rpc_failure",
+        )
+        return succeeded
+    }
+
+    fun stopRideRequestViewer(requestId: String) {
+        if (requestId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = rideExposureGateway.stopViewingRequest(requestId)
+            RideObservability.event(
+                "ride_viewer_stop",
+                outcome = if (result.isSuccess) "SUCCEEDED" else "UNAVAILABLE",
+                requestId = requestId,
+                detail = if (result.isSuccess) "card_hidden" else "rpc_failure",
+            )
+        }
+    }
+
+    /** Refreshes only the participant-readable event fields; payloads stay server-side. */
+    fun startRideLifecycleTimeline(requestId: String) {
+        if (requestId.isBlank()) return
+        if (rideLifecycleTimelineId == requestId && rideLifecycleTimelineJob?.isActive == true) return
+        stopRideLifecycleTimeline()
+        rideLifecycleTimelineId = requestId
+        _rideLifecycleTimeline.value = RideLifecycleTimelineState(requestId = requestId)
+        rideLifecycleTimelineJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val startedAt = System.currentTimeMillis()
+                try {
+                    val events = SupabaseManager.client.postgrest["ride_trip_events"]
+                        .select(
+                            columns = Columns.list("id", "event_type", "from_state", "to_state", "created_at"),
+                        ) {
+                            filter { eq("trip_id", requestId) }
+                            order("id", io.github.jan.supabase.postgrest.query.Order.DESCENDING)
+                            limit(30)
+                        }
+                        .decodeList<RideTimelineEventProjection>()
+                        .asReversed()
+                    if (rideLifecycleTimelineId != requestId) return@launch
+                    _rideLifecycleTimeline.value = RideLifecycleTimelineState(
+                        requestId = requestId,
+                        events = events,
+                        refreshedAtEpochMs = System.currentTimeMillis(),
+                    )
+                    RideObservability.event(
+                        "ride_timeline_refresh",
+                        outcome = "SUCCEEDED",
+                        requestId = requestId,
+                        count = events.size,
+                        detail = "server_events",
+                        latencyMs = System.currentTimeMillis() - startedAt,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (rideLifecycleTimelineId != requestId) return@launch
+                    _rideLifecycleTimeline.value = _rideLifecycleTimeline.value
+                        .takeIf { it.requestId == requestId }
+                        ?.copy(unavailable = true)
+                        ?: RideLifecycleTimelineState(requestId = requestId, unavailable = true)
+                    RideObservability.event(
+                        "ride_timeline_refresh",
+                        outcome = "UNAVAILABLE",
+                        requestId = requestId,
+                        detail = "query_failure",
+                        latencyMs = System.currentTimeMillis() - startedAt,
+                    )
+                }
+                delay(12_000L)
+            }
+        }
+    }
+
+    fun stopRideLifecycleTimeline(requestId: String? = null) {
+        if (requestId != null && requestId != rideLifecycleTimelineId) return
+        rideLifecycleTimelineJob?.cancel()
+        rideLifecycleTimelineJob = null
+        rideLifecycleTimelineId = null
+        _rideLifecycleTimeline.value = RideLifecycleTimelineState()
+    }
 
     private val _pendingRatingRide = MutableStateFlow<RideRequestEntity?>(null)
     val pendingRatingRide: StateFlow<RideRequestEntity?> = _pendingRatingRide.asStateFlow()
@@ -8827,14 +9129,26 @@ class ObdViewModel @Inject constructor(
                         )
                     }.onSuccess {
                         _rideDriverPresenceHealthy.value = true
-                        Log.i("ElysiumRidesPresence", "PRESENCE_ACK")
+                        RideObservability.event(
+                            "driver_presence_heartbeat",
+                            outcome = "SUCCEEDED",
+                            detail = "heartbeat_ack",
+                        )
                     }.onFailure { error ->
                         _rideDriverPresenceHealthy.value = false
-                        Log.w("ElysiumRidesPresence", "Driver presence heartbeat failed", error)
+                        RideObservability.event(
+                            "driver_presence_heartbeat",
+                            outcome = "FAILED",
+                            detail = "heartbeat_failed",
+                        )
                     }
                 } else {
                     _rideDriverPresenceHealthy.value = false
-                    Log.w("ElysiumRidesPresence", "Fresh GPS unavailable")
+                    RideObservability.event(
+                        "driver_presence_heartbeat",
+                        outcome = "UNAVAILABLE",
+                        detail = "location_stale",
+                    )
                 }
                 delay(27_000L)
             }
@@ -8858,7 +9172,7 @@ class ObdViewModel @Inject constructor(
             rideProjectionOwnerId = null
             _rideProjectionConnectionState.value =
                 RideProjectionConnectionState.AUTHENTICATION_REQUIRED
-            Log.d("ElysiumRides", "Ride projection deferred until authentication")
+            RideObservability.event("projection_refresh", outcome = "REJECTED", detail = "authentication_required")
             return
         }
         rideProjectionOwnerId = ownerId
@@ -8880,12 +9194,17 @@ class ObdViewModel @Inject constructor(
         rideProjectionJob = viewModelScope.launch(Dispatchers.IO) {
             _rideProjectionConnectionState.value =
                 RideProjectionConnectionState.CONNECTING
+            RideObservability.event("ride_realtime_state_changed", outcome = "PENDING", detail = "realtime_wakeup")
             val realtimeWakeUps = rideRemoteProjectionRepository
                 .realtimeWakeUps()
                 .onEach {
+                    val wasLive = _rideProjectionConnectionState.value == RideProjectionConnectionState.LIVE
                     _rideProjectionConnectionState.value =
                         RideProjectionConnectionState.LIVE
                     activeOperationsRegistry.heartbeat(operationId, OperationState.RUNNING)
+                    if (!wasLive) {
+                        RideObservability.event("ride_realtime_state_changed", outcome = "AVAILABLE", detail = "realtime_connected")
+                    }
                 }
                 .retryWhen { error, attempt ->
                     if (currentCloudUserId() == null) {
@@ -8897,10 +9216,12 @@ class ObdViewModel @Inject constructor(
                         _rideProjectionConnectionState.value =
                             RideProjectionConnectionState.RECOVERING
                         activeOperationsRegistry.heartbeat(operationId, OperationState.RETRYING)
-                        Log.w(
-                            "ElysiumRides",
-                            "Realtime wake-up interrupted; reconnecting in ${delayMs}ms",
-                            error,
+                        RideObservability.event(
+                            "ride_realtime_reconnect",
+                            outcome = "PENDING",
+                            count = attempt.toInt().coerceAtLeast(0),
+                            detail = "reconnect_scheduled",
+                            latencyMs = delayMs,
                         )
                         delay(delayMs)
                         _rideProjectionConnectionState.value =
@@ -8928,6 +9249,7 @@ class ObdViewModel @Inject constructor(
         rideProjectionJob = null
         rideProjectionOwnerId = null
         _rideProjectionConnectionState.value = RideProjectionConnectionState.IDLE
+        RideObservability.event("ride_realtime_state_changed", detail = "realtime_disconnected")
         activeOperationsRegistry.complete("ride-realtime-projection")
     }
 
@@ -8941,7 +9263,6 @@ class ObdViewModel @Inject constructor(
         RideObservability.event("projection_refresh_started")
         when (val result = rideRemoteProjectionRepository.refreshVisibleRides()) {
             is RideProjectionRefreshResult.Refreshed -> {
-                Log.d("ElysiumRides", "Remote ride projection refreshed: ${result.count}")
                 RideObservability.event("projection_refresh", count = result.count, detail = "refreshed")
                 reconcileActiveRideAfterProjection()
                 rideDao.getPendingChatMessages().map { it.rideRequestId }.distinct().forEach { syncRideChat(it) }
@@ -8949,12 +9270,10 @@ class ObdViewModel @Inject constructor(
             RideProjectionRefreshResult.AuthenticationRequired -> {
                 _rideProjectionConnectionState.value =
                     RideProjectionConnectionState.AUTHENTICATION_REQUIRED
-                Log.d("ElysiumRides", "Ride projection waiting for authenticated session")
                 RideObservability.event("projection_refresh", outcome = "REJECTED", detail = "authentication_required")
             }
             is RideProjectionRefreshResult.Failed -> {
-                Log.w("ElysiumRides", "Ride projection refresh failed: ${result.message}")
-                RideObservability.event("projection_refresh", outcome = "FAILED", detail = result.message)
+                RideObservability.event("projection_refresh", outcome = "FAILED", detail = "remote_failure")
             }
         }
     }
@@ -9019,12 +9338,13 @@ class ObdViewModel @Inject constructor(
                     buildJsonObject { put("p_availability", "AVAILABLE") },
                 )
             }.onSuccess {
+                RideObservability.event("driver_presence_activation", outcome = "SUCCEEDED", detail = "presence_available")
                 if (_rideDriverMode.value && currentCloudUserId() == ownerId) {
                     startRideDriverPresenceHeartbeat(ownerId)
                 }
-            }.onFailure { error ->
+            }.onFailure {
                 stopRideDriverPresenceHeartbeat()
-                Log.w("ElysiumRidesPresence", "Presence activation failed", error)
+                RideObservability.event("driver_presence_activation", outcome = "FAILED", detail = "remote_failure")
             }
         }
     }
@@ -9067,8 +9387,10 @@ class ObdViewModel @Inject constructor(
                         put("p_availability", "OFFLINE")
                     }
                     SupabaseManager.client.postgrest.rpc("ride_set_driver_availability_v1", params)
-                }.onFailure { error ->
-                    android.util.Log.w("ElysiumRides", "Offline presence sync failed: ${error.message}")
+                }.onSuccess {
+                    RideObservability.event("driver_presence_activation", outcome = "SUCCEEDED", detail = "presence_offline")
+                }.onFailure {
+                    RideObservability.event("driver_presence_activation", outcome = "FAILED", detail = "remote_failure")
                 }
             }
         }
@@ -9085,8 +9407,8 @@ class ObdViewModel @Inject constructor(
                         put("p_captured_at", Instant.ofEpochMilli(capturedAtEpochMs).toString())
                     },
                 )
-            }.onFailure { error ->
-                Log.w("ElysiumRides", "Liveness evidence pending remote confirmation", error)
+            }.onFailure {
+                RideObservability.event("ride_driver_liveness_sync", outcome = "PENDING", detail = "remote_failure")
                 _rideVerificationNotice.emit(
                     "Presencia validada en el dispositivo; la nube la confirmará al recuperar conexión.",
                 )
@@ -9105,7 +9427,9 @@ class ObdViewModel @Inject constructor(
                     .decodeList<RemoteRideDriverVehicleSummary>()
                     .map(RemoteRideDriverVehicleSummary::toDomain)
             }.onSuccess { _rideDriverVehicles.value = it }
-                .onFailure { Log.w("ElysiumRides", "Vehicle fleet refresh failed", it) }
+                .onFailure {
+                    RideObservability.event("ride_driver_vehicle_refresh", outcome = "FAILED", detail = "remote_failure")
+                }
         }
     }
 
@@ -9204,16 +9528,25 @@ class ObdViewModel @Inject constructor(
         canSelectRide(request, _rideDriverMode.value)
 
     private fun canSelectRide(request: RideRequestEntity, driverMode: Boolean): Boolean {
-        if (request.status in setOf("COMPLETED", "CANCELLED", "EXPIRED", "VOIDED") ||
-            request.serverState in setOf("COMPLETED", "CANCELLED", "EXPIRED", "VOIDED")
-        ) {
-            return false
-        }
         val currentDriverId = driverVerification.value?.driverId
         val actorId = currentRideActorId
         val cloudUserId = currentCloudUserId()
 
         val myIds = listOfNotNull(currentDriverId, actorId, cloudUserId).toSet()
+        val isCompletedPassengerReceipt = !driverMode &&
+            com.elysium369.meet.ride.domain.RideActiveSelectionPolicy.canRestoreCompletedPassengerReceipt(
+                passengerActorIds = myIds,
+                passengerId = request.passengerId,
+                serverState = request.serverState,
+                serverVersion = request.serverVersion,
+            )
+        if (
+            (request.status in setOf("COMPLETED", "CANCELLED", "EXPIRED", "VOIDED") ||
+                request.serverState in setOf("COMPLETED", "CANCELLED", "EXPIRED", "VOIDED")) &&
+            !isCompletedPassengerReceipt
+        ) {
+            return false
+        }
         val isAssignedDriver = request.assignedDriverId != null && myIds.contains(request.assignedDriverId)
         val isPassenger = request.passengerId != null && myIds.contains(request.passengerId)
 
@@ -9265,10 +9598,20 @@ class ObdViewModel @Inject constructor(
             rideDao.getRequestById(selected.rideRequestId)
         }
         if (request == null) {
-            Log.w("ElysiumRides", "Active ride unavailable locally; durable pointer retained")
+            RideObservability.event(
+                "ride_authoritative_projection",
+                outcome = "PENDING",
+                requestId = selected.rideRequestId,
+                detail = "projection_stale",
+            )
         } else if (!canSelectRide(request, driverMode)) {
             withContext(Dispatchers.IO) { rideDao.clearActiveRideSelection(roleKey) }
-            Log.w("ElysiumRides", "Rejected active ride pointer outside current actor/role scope")
+            RideObservability.event(
+                "active_ride_selection_rejected",
+                outcome = "REJECTED",
+                requestId = request.requestId,
+                detail = "role_mismatch",
+            )
             applyActiveRide(null)
         } else if (_rideDriverMode.value == driverMode && (currentCloudUserId() == ownerId || activePrincipalKernel.current().id == ownerId)) {
             applyActiveRide(request)
@@ -9303,19 +9646,6 @@ class ObdViewModel @Inject constructor(
                     ) return@collect
                     if (latest == null) return@collect
                     if (latest.status == "CANCELLED" || latest.serverState == "CANCELLED") {
-                        // ── Notification: viaje cancelado ──
-                        val isDriver = _rideDriverMode.value
-                        com.elysium369.meet.core.notification.ElysiumNotificationHub.processRideStateChange(
-                            context = context,
-                            requestId = latest.requestId,
-                            effectiveState = "CANCELLED",
-                            isDriver = isDriver,
-                            partyName = if (isDriver) latest.passengerName else latest.assignedDriverName,
-                            price = latest.finalPrice ?: latest.priceOffer,
-                            pickupAddress = latest.pickupAddress,
-                            destAddress = latest.destAddress,
-                            currency = latest.currency
-                        )
                         rideDao.clearActiveRideSelectionsForRide(request.requestId)
                         applyActiveRide(null)
                     } else {
@@ -9323,7 +9653,6 @@ class ObdViewModel @Inject constructor(
                         // Keep completion visible for receipt and feedback; never freeze a version.
                         _activeRideRequest.value = latest
 
-                        // ── Notification: disparar pop-up en cada cambio de estado ──
                         val effectiveState = latest.serverState?.ifBlank { latest.status } ?: latest.status
                         val transitionedLiveToCompleted =
                             previousEffectiveState != null &&
@@ -9331,18 +9660,6 @@ class ObdViewModel @Inject constructor(
                                 effectiveState == "COMPLETED"
                         previousEffectiveState = effectiveState
                         val isDriver = _rideDriverMode.value
-                        com.elysium369.meet.core.notification.ElysiumNotificationHub.processRideStateChange(
-                            context = context,
-                            requestId = latest.requestId,
-                            effectiveState = effectiveState,
-                            isDriver = isDriver,
-                            partyName = if (isDriver) latest.passengerName else latest.assignedDriverName,
-                            price = latest.finalPrice ?: latest.priceOffer,
-                            pickupAddress = latest.pickupAddress,
-                            destAddress = latest.destAddress,
-                            currency = latest.currency
-                        )
-
                         if (canSelectRideForCurrentRole(latest)) {
                             promptRideRating(
                                 ride = latest,
@@ -9363,13 +9680,35 @@ class ObdViewModel @Inject constructor(
                 }
             }
             jobOffersCollection = viewModelScope.launch {
+                var previouslyObservedConfirmedOfferIds: Set<String>? = null
                 rideDao.getOffersForRequest(request.requestId).collect {
-                    // ── Notification: nuevas ofertas de viaje ──
-                    com.elysium369.meet.core.notification.ElysiumNotificationHub.processNewOffers(
-                        context = context,
-                        tripId = request.requestId,
-                        offers = it,
-                        isDriver = _rideDriverMode.value
+                    val confirmedOffers = it.filter { offer ->
+                        offer.serverProjectionConfirmed && offer.status == "PENDING"
+                    }
+                    val confirmedIds = confirmedOffers.mapTo(mutableSetOf()) { offer -> offer.offerId }
+                    val previouslyObserved = previouslyObservedConfirmedOfferIds
+                    if (!_rideDriverMode.value && previouslyObserved != null) {
+                        (confirmedIds - previouslyObserved).forEach { newOfferId ->
+                            confirmedOffers.firstOrNull { offer -> offer.offerId == newOfferId }?.let { offer ->
+                                com.elysium369.meet.ride.notification.RideNotificationCoordinator(
+                                    context,
+                                    currentCloudUserId(),
+                                ).notifyAuthoritativeOffer(
+                                    tripId = request.requestId,
+                                    offerId = offer.offerId,
+                                    status = offer.status,
+                                    serverProjectionConfirmed = offer.serverProjectionConfirmed,
+                                )
+                            }
+                        }
+                    }
+                    previouslyObservedConfirmedOfferIds = confirmedIds
+                    RideObservability.event(
+                        "ride_offer_projection_observed",
+                        outcome = "SUCCEEDED",
+                        requestId = request.requestId,
+                        count = confirmedOffers.size,
+                        detail = "server_projection",
                     )
                     _rideOffers.value = it
                 }
@@ -9485,7 +9824,11 @@ class ObdViewModel @Inject constructor(
                 }
             }
             is com.elysium369.meet.automation.AiAction.AdvanceRideStatus -> {
-                Log.w("AiAutomation", "Arbitrary ride status advance rejected: transitions must be server-authoritative")
+                RideObservability.event(
+                    "booking_command_rejected",
+                    outcome = "REJECTED",
+                    detail = "server_authority_required",
+                )
                 dumpAiStateSnapshot()
             }
             is com.elysium369.meet.automation.AiAction.SubmitOffer -> {
@@ -9518,11 +9861,17 @@ class ObdViewModel @Inject constructor(
                 dumpAiStateSnapshot()
             }
             is com.elysium369.meet.automation.AiAction.VoiceCommand -> {
-                Log.i("ObdViewModel", "VoiceCommand received via AiAction: ${action.command}")
                 val q = action.command.lowercase().trim()
                 if (q.contains("viaje") || q.contains("ride") || q.contains("transporte")) {
                     setRideDriverMode(false)
                 }
+                com.elysium369.meet.core.audio.VoiceInteractionBus.default.emit(
+                    com.elysium369.meet.core.audio.VoiceTranscriptEvent.Final(
+                        utteranceId = "automation-${System.currentTimeMillis()}-${automationVoiceSequence.incrementAndGet()}",
+                        text = action.command,
+                        confidence = 1.0f,
+                    ),
+                )
                 dumpAiStateSnapshot()
             }
             is com.elysium369.meet.automation.AiAction.CancelRide -> {
@@ -9547,6 +9896,8 @@ class ObdViewModel @Inject constructor(
         }
     }
 
+    private val automationVoiceSequence = AtomicLong(0L)
+
     fun dumpAiStateSnapshot() {
         val activeRide = _activeRideRequest.value
         val openRides = openRideRequests.value
@@ -9561,6 +9912,7 @@ class ObdViewModel @Inject constructor(
             timestamp = System.currentTimeMillis(),
             currentRoute = com.elysium369.meet.automation.AiAutomationBridge.currentRoute,
             isDriverMode = _rideDriverMode.value,
+            rideBookingAssistantStep = _rideBookingAssistantState.value.step.name,
             activeRideId = activeRide?.requestId,
             activeRideStatus = activeRide?.status,
             activeRidePickup = activeRide?.pickupAddress,
@@ -9635,8 +9987,15 @@ class ObdViewModel @Inject constructor(
                         RideLocationTrackingService.stop(context)
                         return@collectLatest
                     }
-                    // Start GPS forensic trail recording
-                    if (!GpsTrailRecorder.hasActiveRecording(context)) {
+                    // A single active-trail key belongs to exactly one ride.
+                    // Finalize the previous driver's trail before rotating it.
+                    val previousTrailRideId = GpsTrailRecorder.getActiveRideId(context)
+                    if (previousTrailRideId != null && previousTrailRideId != ride.requestId) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            GpsTrailRecorder.stopRecording(context, previousTrailRideId)
+                        }
+                    }
+                    if (GpsTrailRecorder.getActiveRideId(context) != ride.requestId) {
                         GpsTrailRecorder.startRecording(
                             context = context,
                             rideId = ride.requestId,
@@ -9645,7 +10004,14 @@ class ObdViewModel @Inject constructor(
                         )
                     }
                     runCatching { RideLocationTrackingService.start(context, ride.requestId) }
-                        .onFailure { Log.w("ElysiumRides", "Unable to start visible trip tracking", it) }
+                        .onFailure {
+                            RideObservability.event(
+                                "ride_location_tracking_started",
+                                outcome = "FAILED",
+                                requestId = ride.requestId,
+                                detail = "provider_error",
+                            )
+                        }
                     while (isActive) {
                         detectCurrentLocation(context)
                         delay(2_500)
@@ -9812,8 +10178,12 @@ class ObdViewModel @Inject constructor(
                     ),
                 )
             }
-        }.onFailure { error ->
-            Log.w("ElysiumRides", "Ride chat sync deferred", error)
+        }.onFailure {
+            RideObservability.event(
+                "ride_chat_sync",
+                outcome = "PENDING",
+                detail = "network_unavailable",
+            )
         }
     }
 
@@ -10068,6 +10438,8 @@ class ObdViewModel @Inject constructor(
         result: RideCommandEnqueueResult,
         acceptedMessage: String,
     ): Boolean {
+        val enqueued = result is RideCommandEnqueueResult.Enqueued ||
+            result is RideCommandEnqueueResult.AlreadyQueued
         val message = when (result) {
             RideCommandEnqueueResult.Enqueued -> acceptedMessage
             RideCommandEnqueueResult.AlreadyQueued ->
@@ -10080,8 +10452,7 @@ class ObdViewModel @Inject constructor(
                 result.message
         }
         _rideVerificationNotice.emit(message)
-        return result is RideCommandEnqueueResult.Enqueued ||
-            result is RideCommandEnqueueResult.AlreadyQueued
+        return enqueued
     }
 
     fun createRideRequest(
@@ -10108,12 +10479,41 @@ class ObdViewModel @Inject constructor(
         guestName: String? = null,
         guestPhoneE164: String? = null,
         passengerPreferences: RidePassengerPreferences? = null,
+        offeredFareMinorOverride: Long? = null,
+        onSubmissionResult: ((RideRequestSubmissionResult) -> Unit)? = null,
     ) {
         viewModelScope.launch(Dispatchers.IO) {
+            suspend fun reportSubmissionResult(
+                queued: Boolean,
+                message: String? = null,
+                requestId: String? = null,
+                createdAtEpochMs: Long? = null,
+                canRetryWithoutReview: Boolean = false,
+            ) {
+                onSubmissionResult?.let { callback ->
+                    withContext(Dispatchers.Main.immediate) {
+                        callback(
+                            RideRequestSubmissionResult(
+                                queued = queued,
+                                message = message,
+                                requestId = requestId,
+                                createdAtEpochMs = createdAtEpochMs,
+                                canRetryWithoutReview = canRetryWithoutReview,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            suspend fun rejectSubmission(message: String) {
+                _rideVerificationNotice.emit(message)
+                reportSubmissionResult(queued = false, message = message)
+            }
+
             if (passengerPreferences?.vehicleKind == com.elysium369.meet.ride.domain.RideVehicleKind.MOTORCYCLE &&
                 (passengerPreferences.kidsCount != 0 || passengerPreferences.fivePassengers ||
                     passengerPreferences.pet != com.elysium369.meet.ride.domain.RidePetType.NONE)) {
-                _rideVerificationNotice.emit("La moto admite un solo pasajero, sin acompañantes ni mascotas.")
+                rejectSubmission("La moto admite un solo pasajero, sin acompañantes ni mascotas.")
                 return@launch
             }
             // A route cannot be calculated from a text label alone. Reject an
@@ -10127,7 +10527,7 @@ class ObdViewModel @Inject constructor(
                 !(destLat == 0.0 && destLng == 0.0)
             if (!coordinatesAreValid) {
                 RideObservability.event("ride_request_rejected", outcome = "REJECTED", detail = "invalid_destination_coordinates")
-                _rideVerificationNotice.emit(
+                rejectSubmission(
                     "Selecciona un destino del mapa para calcular la ruta y el ETA.",
                 )
                 return@launch
@@ -10137,7 +10537,7 @@ class ObdViewModel @Inject constructor(
                 .uppercase()
                 .takeIf { it.matches(Regex("[A-Z]{2}")) }
             if (normalizedCountryCode == null) {
-                _rideVerificationNotice.emit(
+                rejectSubmission(
                     "No se pudo validar el país de recogida. Actualiza el GPS.",
                 )
                 return@launch
@@ -10152,9 +10552,7 @@ class ObdViewModel @Inject constructor(
                         durationSeconds = estimatedDurationSeconds,
                     )
                 }.getOrElse {
-                    _rideVerificationNotice.emit(
-                        it.message ?: "No se pudo calcular la tarifa por tiempo y distancia.",
-                    )
+                    rejectSubmission("No se pudo calcular la tarifa por tiempo y distancia.")
                     return@launch
                 }
             } else {
@@ -10162,18 +10560,19 @@ class ObdViewModel @Inject constructor(
             }
             val offeredFareMinor = meteredQuote?.estimatedTotalMinor
                 ?: run {
-                    val priceOfferMinor = rideFareToMinorUnits(priceOffer, currency)
+                    val priceOfferMinor = offeredFareMinorOverride
+                        ?: rideFareToMinorUnits(priceOffer, currency)
                     RideFareBidPolicy.normalizeMinor(priceOfferMinor, currency)
                 }
             if (offeredFareMinor <= 0L) {
-                _rideVerificationNotice.emit("La tarifa debe ser mayor que cero.")
+                rejectSubmission("La tarifa debe ser mayor que cero.")
                 return@launch
             }
             val authoritativePaymentMethod = when (paymentMethod.trim().uppercase()) {
                 "CASH" -> "CASH"
                 "SINPE", "SINPE_MOVIL" -> "SINPE"
                 else -> {
-                    _rideVerificationNotice.emit(
+                    rejectSubmission(
                         "Selecciona Efectivo o SINPE antes de solicitar el viaje.",
                     )
                     return@launch
@@ -10184,7 +10583,7 @@ class ObdViewModel @Inject constructor(
                 it.matches(Regex("^\\+[1-9][0-9]{7,14}$"))
             }
             if ((normalizedGuestName == null) != (normalizedGuestPhone == null)) {
-                _rideVerificationNotice.emit(
+                rejectSubmission(
                     "Para pedir a otra persona, indica nombre y teléfono en formato internacional.",
                 )
                 return@launch
@@ -10203,7 +10602,7 @@ class ObdViewModel @Inject constructor(
                 destLatitude = destLat,
                 destLongitude = destLng,
                 destAddress = destAddr,
-                priceOffer = offeredFareMinor.toDouble(),
+                priceOffer = RideFarePresentation.majorUnitsFromMinor(offeredFareMinor, currency) ?: 0.0,
                 priceOfferMinor = offeredFareMinor,
                 currency = currency,
                 estimatedDistanceKm = estDistance,
@@ -10214,7 +10613,7 @@ class ObdViewModel @Inject constructor(
                 distanceRateMinorPerKm = meteredQuote?.distanceRateMinorPerKm ?: 0L,
                 timeRateMinorPerMinute = meteredQuote?.timeRateMinorPerMinute ?: 0L,
                 estimatedFareMinor = offeredFareMinor,
-                fareRateCardVersion = meteredQuote?.rateCardVersion ?: 1L,
+                fareRateCardVersion = meteredQuote?.rateCardVersion ?: RideFareEngine.COSTA_RICA_RATE_CARD_VERSION,
                 allowsInTripStops = RideFareEngine.allowsStopsDuringTrip(fareMode),
                 fareBreakdownJson = if (meteredQuote == null) {
                     """{"mode":"OPEN_BID","acceptedFareMinor":$offeredFareMinor,"currency":"${currency.uppercase()}","preferences":$prefsJson}"""
@@ -10230,52 +10629,83 @@ class ObdViewModel @Inject constructor(
                 syncState = "PENDING",
                 createdAt = System.currentTimeMillis()
             )
-            rideDao.insertRequest(request)
-            val result = rideCommandRepository.enqueue(
-                envelope = rideCommandEnvelope(
-                    requestId = request.requestId,
-                    serverVersion = 0L,
-                    type = if (isGuestRide) {
-                        RideCommandType.PUBLISH_GUEST
-                    } else {
-                        RideCommandType.PUBLISH
-                    },
-                ),
-                payload = RideCommandPayload(
-                    displayName = passengerName,
-                    guestName = normalizedGuestName,
-                    guestPhoneE164 = normalizedGuestPhone,
-                    countryCode = normalizedCountryCode,
-                    pickupLatitude = pickupLat.toString(),
-                    pickupLongitude = pickupLng.toString(),
-                    pickupAddress = pickupAddr,
-                    destinationLatitude = destLat.toString(),
-                    destinationLongitude = destLng.toString(),
-                    destinationAddress = destAddr,
-                    offeredFareMinor = offeredFareMinor,
-                    currency = currency.uppercase(),
-                    paymentMethod = authoritativePaymentMethod,
-                    stopsJson = stopsJson,
-                    fareMode = fareMode.name,
-                    distanceRateMinorPerKm = meteredQuote?.distanceRateMinorPerKm ?: 0L,
-                    timeRateMinorPerMinute = meteredQuote?.timeRateMinorPerMinute ?: 0L,
-                    estimatedDistanceMeters = estimatedDistanceMeters,
-                    estimatedDurationSeconds = estimatedDurationSeconds,
-                    fareRateCardVersion = meteredQuote?.rateCardVersion ?: 1L,
-                    allowsInTripStops = RideFareEngine.allowsStopsDuringTrip(fareMode),
-                    detail = prefsJson,
-                ),
-            )
-            val queued = reportRideCommandEnqueue(
-                result = result,
-                acceptedMessage =
-                    "Solicitud enviada. La autoridad de Viajes está confirmándola.",
-            )
+            val queued = try {
+                rideDao.insertRequest(request)
+                RideObservability.record(
+                    RideObservability.event(
+                        type = RideTelemetryEventType.RIDE_CREATED,
+                        tripId = request.requestId,
+                    ),
+                )
+                val result = rideCommandRepository.enqueue(
+                    envelope = rideCommandEnvelope(
+                        requestId = request.requestId,
+                        serverVersion = 0L,
+                        type = if (isGuestRide) {
+                            RideCommandType.PUBLISH_GUEST
+                        } else {
+                            RideCommandType.PUBLISH
+                        },
+                    ),
+                    payload = RideCommandPayload(
+                        displayName = passengerName,
+                        guestName = normalizedGuestName,
+                        guestPhoneE164 = normalizedGuestPhone,
+                        countryCode = normalizedCountryCode,
+                        pickupLatitude = pickupLat.toString(),
+                        pickupLongitude = pickupLng.toString(),
+                        pickupAddress = pickupAddr,
+                        destinationLatitude = destLat.toString(),
+                        destinationLongitude = destLng.toString(),
+                        destinationAddress = destAddr,
+                        offeredFareMinor = offeredFareMinor,
+                        currency = currency.uppercase(),
+                        paymentMethod = authoritativePaymentMethod,
+                        stopsJson = stopsJson,
+                        fareMode = fareMode.name,
+                        distanceRateMinorPerKm = meteredQuote?.distanceRateMinorPerKm ?: 0L,
+                        timeRateMinorPerMinute = meteredQuote?.timeRateMinorPerMinute ?: 0L,
+                        estimatedDistanceMeters = estimatedDistanceMeters,
+                        estimatedDurationSeconds = estimatedDurationSeconds,
+                        fareRateCardVersion = meteredQuote?.rateCardVersion ?: RideFareEngine.COSTA_RICA_RATE_CARD_VERSION,
+                        allowsInTripStops = RideFareEngine.allowsStopsDuringTrip(fareMode),
+                        detail = prefsJson,
+                    ),
+                )
+                reportRideCommandEnqueue(
+                    result = result,
+                    acceptedMessage =
+                        "Solicitud guardada para confirmación de Viajes. Aún no se considera publicada.",
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                runCatching { rideDao.deleteRequest(request.requestId) }
+                _rideVerificationNotice.emit("No se pudo guardar la solicitud en la cola segura. Revisa la conexión y vuelve a confirmar.")
+                reportSubmissionResult(
+                    queued = false,
+                    message = "No se pudo guardar la solicitud en la cola segura. Revisa la conexión y vuelve a confirmar.",
+                    canRetryWithoutReview = true,
+                )
+                return@launch
+            }
             if (!queued) {
                 rideDao.deleteRequest(request.requestId)
+                reportSubmissionResult(
+                    queued = false,
+                    message = "No se pudo guardar la solicitud en la cola segura. Revisa la conexión y vuelve a confirmar.",
+                    canRetryWithoutReview = true,
+                )
                 return@launch
             }
             withContext(Dispatchers.Main) {
+                onSubmissionResult?.invoke(
+                    RideRequestSubmissionResult(
+                        queued = true,
+                        requestId = request.requestId,
+                        createdAtEpochMs = request.createdAt,
+                    ),
+                )
                 selectActiveRide(request)
             }
         }
@@ -10367,6 +10797,7 @@ class ObdViewModel @Inject constructor(
 
             val counterPriceMinor = rideFareToMinorUnits(counterPrice, currency)
             val fareMinor = RideFareBidPolicy.normalizeMinor(counterPriceMinor, currency)
+            val normalizedPrice = RideFarePresentation.majorUnitsFromMinor(fareMinor, currency) ?: counterPrice
             val offerId = UUID.randomUUID().toString()
 
             val verifiedDriver = driverVerification.value
@@ -10383,7 +10814,8 @@ class ObdViewModel @Inject constructor(
                 driverRating = request.driverRating ?: 0.0,
                 driverTotalTrips = 0,
                 vehicleDescription = dVeh,
-                counterPrice = counterPrice,
+                counterPrice = normalizedPrice,
+                counterPriceMinor = fareMinor,
                 currency = currency,
                 estimatedArrivalMin = estArrivalMin,
                 driverLatitude = gps.latitude,
@@ -11108,59 +11540,35 @@ class ObdViewModel @Inject constructor(
     }
 
     fun updateRidePrice(requestId: String, newPrice: Double) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val request = rideDao.getRequestById(requestId) ?: return@launch
-            val newPriceMinor = rideFareToMinorUnits(newPrice, request.currency)
-            val normalizedMinor = RideFareBidPolicy.normalizeMinor(newPriceMinor, request.currency)
-            val normalizedPrice = normalizedMinor.toDouble()
-            val updated = request.copy(priceOffer = normalizedPrice)
-            rideDao.insertRequest(updated)
-
-            val systemMsg = RideChatMessageEntity(
-                messageId = UUID.randomUUID().toString(),
-                rideRequestId = requestId,
-                senderId = "SYSTEM",
-                senderName = "Sistema",
-                senderRole = "SYSTEM",
-                messageType = "TEXT",
-                textContent = "El pasajero ajustó la oferta Elysium a $normalizedPrice ${request.currency}.",
-                createdAt = System.currentTimeMillis()
-            )
-            rideDao.insertChatMessage(systemMsg)
-
-            withContext(Dispatchers.Main) {
-                _activeRideRequest.value = updated
-            }
-        }
+        publishRidePriceIncrease(requestId, newPrice)
     }
 
     fun publishRidePriceIncrease(requestId: String, newPrice: Double) {
         viewModelScope.launch(Dispatchers.IO) {
             val request = rideDao.getRequestById(requestId) ?: return@launch
+            if (request.fareMode != RideFareMode.OPEN_BID.name) {
+                _rideVerificationNotice.emit("Tiempo + Distancia no permite modificar manualmente la tarifa.")
+                RideObservability.event("ride_fare_update", outcome = "REJECTED", requestId = requestId, detail = "metered_fare_immutable")
+                return@launch
+            }
+            if (request.serverVersion <= 0L) {
+                _rideVerificationNotice.emit("La solicitud aún no tiene confirmación del servidor. Sincroniza e intenta de nuevo.")
+                RideObservability.event("ride_fare_update", outcome = "REJECTED", requestId = requestId, detail = "missing_server_version")
+                return@launch
+            }
             val newPriceMinor = rideFareToMinorUnits(newPrice, request.currency)
             val normalizedMinor = RideFareBidPolicy.normalizeMinor(newPriceMinor, request.currency)
-            val normalizedPrice = normalizedMinor.toDouble()
-            val updated = request.copy(priceOffer = normalizedPrice, priceOfferMinor = normalizedMinor)
-            rideDao.insertRequest(updated)
-
-            val systemMsg = RideChatMessageEntity(
-                messageId = UUID.randomUUID().toString(),
-                rideRequestId = requestId,
-                senderId = "SYSTEM",
-                senderName = "Sistema",
-                senderRole = "SYSTEM",
-                messageType = "TEXT",
-                textContent = "El pasajero aumentó la oferta a $normalizedPrice ${request.currency}.",
-                createdAt = System.currentTimeMillis()
-            )
-            rideDao.insertChatMessage(systemMsg)
-
-            withContext(Dispatchers.Main) {
-                _activeRideRequest.value = updated
+            val currentFareMinor = RideFarePresentation.storedFareMinor(
+                request.priceOfferMinor,
+                request.priceOffer,
+                request.currency,
+            ) ?: 0L
+            if (normalizedMinor <= currentFareMinor) {
+                _rideVerificationNotice.emit("Elige un aumento mayor que tu oferta actual.")
+                return@launch
             }
 
-            // Authoritative Cloud Sync to notify all drivers via Supabase (CAS & Idempotent)
-            val rpcResult = runCatching {
+            val rpcResult = try {
                 SupabaseManager.client.postgrest.rpc(
                     function = "ride_change_fare_v1",
                     parameters = kotlinx.serialization.json.buildJsonObject {
@@ -11170,12 +11578,37 @@ class ObdViewModel @Inject constructor(
                         put("p_expected_version", request.serverVersion)
                         put("p_idempotency_key", java.util.UUID.randomUUID().toString())
                     }
+                ).decodeAs<JsonObject>()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                RideObservability.event(
+                    "ride_fare_update",
+                    outcome = "FAILED",
+                    requestId = requestId,
+                    detail = error::class.simpleName ?: "remote_failure",
                 )
+                _rideVerificationNotice.emit("No se pudo confirmar el aumento. Tu oferta anterior sigue vigente.")
+                refreshRideProjectionNow()
+                return@launch
             }
-            if (rpcResult.isFailure) {
-                android.util.Log.w("ObdViewModel", "ride_change_fare_v1 failed closed: ${rpcResult.exceptionOrNull()?.message}")
+
+            val accepted = rpcResult["ok"]?.jsonPrimitive?.booleanOrNull == true ||
+                rpcResult["success"]?.jsonPrimitive?.booleanOrNull == true
+            if (!accepted) {
+                RideObservability.event(
+                    "ride_fare_update",
+                    outcome = "REJECTED",
+                    requestId = requestId,
+                    detail = "server_rejected",
+                )
+                _rideVerificationNotice.emit("El servidor no aceptó el cambio. Tu oferta anterior sigue vigente.")
+                refreshRideProjectionNow()
+                return@launch
             }
-            _rideVerificationNotice.emit("Oferta aumentada a ${normalizedPrice.toInt()} ${request.currency}. Notificando a choferes...")
+
+            RideObservability.event("ride_fare_update", outcome = "SUCCEEDED", requestId = requestId)
+            _rideVerificationNotice.emit("Aumento confirmado por el servidor: ${RideFarePresentation.formatMinor(normalizedMinor, request.currency)}. Notificando a choferes…")
             refreshRideProjectionNow()
         }
     }
@@ -11271,7 +11704,12 @@ class ObdViewModel @Inject constructor(
                 rideChatBridge?.broadcastMessage(entity, imageBytes)
             } catch (error: Exception) {
                 destination.delete()
-                Log.e("ObdViewModel", "Failed to persist ride chat image", error)
+                RideObservability.event(
+                    "ride_chat_media_failure",
+                    outcome = "FAILED",
+                    requestId = requestId,
+                    detail = "local_write_failure",
+                )
             }
         }
     }
@@ -11308,7 +11746,12 @@ class ObdViewModel @Inject constructor(
                 rideChatBridge?.broadcastMessage(entity, bytes)
             } catch (error: Exception) {
                 destination.delete()
-                Log.e("ObdViewModel", "Failed to persist ride chat image from bytes", error)
+                RideObservability.event(
+                    "ride_chat_media_failure",
+                    outcome = "FAILED",
+                    requestId = requestId,
+                    detail = "local_write_failure",
+                )
             }
         }
     }

@@ -1,6 +1,5 @@
 package com.elysium369.meet.ride.communications
 
-import android.util.Log
 import com.elysium369.meet.communications.CallConnectionState
 import com.elysium369.meet.communications.CallTransportOutcome
 import com.elysium369.meet.communications.ElysiumCallTransport
@@ -21,6 +20,7 @@ import javax.inject.Singleton
 import com.elysium369.meet.communications.CallAudioTransport
 import com.elysium369.meet.communications.MediaSession
 import com.elysium369.meet.communications.RideLiveVoiceBridge
+import com.elysium369.meet.ride.observability.RideObservability
 
 sealed interface RideVoiceState {
     data object Idle : RideVoiceState
@@ -158,7 +158,7 @@ class RideVoiceCoordinator(
                 Result.failure(IllegalStateException("AUTHENTICATION_REQUIRED"))
             }
             CallTransportOutcome.NotConfigured -> {
-                Log.i(tag, "Call endpoint not configured. Activating direct Realtime Live Voice Bridge.")
+                RideObservability.event("ride_voice_transport_selected", outcome = "AVAILABLE", detail = "bridge_fallback")
                 val bridge = liveVoiceBridge
                 if (bridge != null) {
                     val role = if (principalId.startsWith("driver", ignoreCase = true)) "DRIVER" else "PASSENGER"

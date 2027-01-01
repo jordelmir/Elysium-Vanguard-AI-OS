@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -21,7 +21,7 @@ interface PricingFixture {
 }
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const fixturePath = process.argv[2] ?? 'tests/parity/fixtures/crc-ride-pricing-v2.json';
+const fixturePath = process.argv[2] ?? 'tests/parity/fixtures/crc-ride-pricing-v4.json';
 const fixture = JSON.parse(readFileSync(resolve(repoRoot, fixturePath), 'utf8')) as PricingFixture;
 
 function source(path: string): string {
@@ -43,46 +43,52 @@ function expectEqual(actual: string | number, expected: string | number, descrip
 const currencySource = source('android/app/src/main/kotlin/com/elysium369/meet/core/money/CurrencyCode.kt');
 const fareEngineSource = source('android/app/src/main/kotlin/com/elysium369/meet/ride/domain/RideFareEngine.kt');
 const migrationsDir = resolve(repoRoot, 'supabase/migrations');
-const v3Migrations = readdirSync(migrationsDir)
-  .filter((name) => name.endsWith('.sql'))
-  .map((name) => ({ name, sql: source(`supabase/migrations/${name}`) }))
-  .filter(({ sql }) => sql.includes('create or replace function public.ride_create_request_v3('))
-  .sort((a, b) => a.name.localeCompare(b.name));
-
-if (v3Migrations.length === 0) throw new Error('Pricing parity violation: ride_create_request_v3 is missing');
-const currentRideCreate = v3Migrations.at(-1)!;
 const policyMigration = source('supabase/migrations/20260922090000_crc_ride_pricing_authority_parity.sql');
-const meteredMinimumMigration = source('supabase/migrations/20260927230000_ride_metered_minimum_1000.sql');
 const v4MeteredGuardMigration = source('supabase/migrations/20260927233000_ride_v4_metered_minimum_guard.sql');
+const currentRideFarePolicy = source('supabase/migrations/20261114100000_ride_floor_900_and_live_viewers.sql');
 const commissionMigration = source('supabase/migrations/20260920110000_ride_authority_and_completion_audit.sql');
 
 const crcDecimals = Number(expectMatch(currencySource, /CRC\("₡",\s*(\d+)\)/, 'CRC decimalPlaces is missing')[1]);
 const androidDistance = Number(expectMatch(fareEngineSource, /CRC_DISTANCE_RATE_MINOR_PER_KM\s*=\s*(\d+)L/, 'Android distance rate is missing')[1]);
 const androidTime = Number(expectMatch(fareEngineSource, /CRC_TIME_RATE_MINOR_PER_MINUTE\s*=\s*(\d+)L/, 'Android time rate is missing')[1]);
-const serverDistance = Number(expectMatch(currentRideCreate.sql, /p_distance_rate_minor_per_km\s*<>\s*(\d+)/, 'server distance-rate guard is missing')[1]);
-const serverTime = Number(expectMatch(currentRideCreate.sql, /p_time_rate_minor_per_minute\s*<>\s*(\d+)/, 'server time-rate guard is missing')[1]);
+const minimumFare = fixture.minimumFareMinor;
+const meteredMinimumFare = fixture.meteredMinimumFareMinor;
+const normalizedCurrentRideFarePolicy = currentRideFarePolicy.replace(/\s+/g, ' ');
+const currentRateCard = expectMatch(
+  normalizedCurrentRideFarePolicy,
+  /VALUES \( 'CR_GAM', 'STD_RIDE', 4, 'CRC', 0, (\d+), 1000, (\d+), 60, 900, 0, 0, 0, 10000, TRUE, 900,/i,
+  'v4 server rate card is missing the from-zero rates and ₡900 floors',
+);
+const serverDistance = Number(currentRateCard[1]) * 1000 / 1000;
+const serverTime = Number(currentRateCard[2]) * 60 / 60;
 
 expectEqual(crcDecimals, fixture.currencyDecimalPlaces, 'CRC decimalPlaces drifted');
 expectEqual(androidDistance, fixture.distanceRateMinorPerKm, 'Android distance rate drifted');
 expectEqual(androidTime, fixture.timeRateMinorPerMinute, 'Android time rate drifted');
 const androidMeteredMinimum = Number(expectMatch(fareEngineSource, /CRC_METERED_MINIMUM_FARE_MINOR\s*=\s*([\d_]+)L/, 'Android metered minimum is missing')[1].replaceAll('_', ''));
 expectEqual(androidMeteredMinimum, fixture.meteredMinimumFareMinor, 'Android metered minimum drifted');
-expectEqual(serverDistance, fixture.distanceRateMinorPerKm, `${currentRideCreate.name} distance rate drifted`);
-expectEqual(serverTime, fixture.timeRateMinorPerMinute, `${currentRideCreate.name} time rate drifted`);
-expectMatch(meteredMinimumMigration, new RegExp(`METERED_MINIMUM_PARITY=${fixture.marketId}\\|${fixture.serviceCategoryId}\\|${fixture.rateCardVersion}\\|${fixture.currency}\\|${fixture.meteredMinimumFareMinor}`), 'metered minimum marker drifted');
-expectMatch(currentRideCreate.sql, /v_expected_fare\s*:=\s*greatest\(\s*1000,/, 'server estimate lacks metered minimum');
-expectMatch(meteredMinimumMigration, /measured\s*:=\s*case[\s\S]*then greatest\(1000,/, 'shared meter lacks metered minimum');
-expectMatch(v4MeteredGuardMigration, /v_expected_fare\s*:=\s*greatest\(v_raw_fare,\s*v_policy\.metered_minimum_fare_minor\)/, 'v4 bypasses metered minimum');
+expectEqual(serverDistance, fixture.distanceRateMinorPerKm, 'v4 server distance rate drifted');
+expectEqual(serverTime, fixture.timeRateMinorPerMinute, 'v4 server time rate drifted');
+expectMatch(currentRideFarePolicy, new RegExp(`RIDE_FARE_RATE_CARD=${fixture.marketId}\\|${fixture.serviceCategoryId}\\|${fixture.rateCardVersion}\\|${fixture.currency}\\|${fixture.baseFareMinor}\\|${fixture.distanceRateMinorPerKm}\\|${fixture.timeRateMinorPerMinute}\\|${fixture.minimumFareMinor}\\|${fixture.meteredMinimumFareMinor}`), 'active fare card or minimums drifted');
+expectMatch(currentRideFarePolicy, /p_distance_rate_minor_per_km\s*<>\s*v_expected_dist_rate/, 'v4 server distance-rate guard is missing');
+expectMatch(currentRideFarePolicy, /p_time_rate_minor_per_minute\s*<>\s*v_expected_time_rate/, 'v4 server time-rate guard is missing');
+expectMatch(currentRideFarePolicy, /v_expected_dist_rate\s*:=\s*\(v_policy\.per_meter_numerator\s*\*\s*1000\)\s*\/\s*v_policy\.per_meter_denominator/, 'v4 distance rate derivation drifted');
+expectMatch(currentRideFarePolicy, /v_expected_time_rate\s*:=\s*\(v_policy\.per_second_numerator\s*\*\s*60\)\s*\/\s*v_policy\.per_second_denominator/, 'v4 time rate derivation drifted');
+expectMatch(currentRideFarePolicy, /v_raw_fare\s*:=\s*v_base_fare\s*\+\s*v_dist_fare\s*\+\s*v_time_fare/, 'v4 raw metered total no longer starts from zero');
+expectMatch(currentRideFarePolicy, /v_expected_fare\s*:=\s*greatest\(v_raw_fare,\s*v_policy\.metered_minimum_fare_minor\)/, 'v4 bypasses the metered minimum');
+expectMatch(v4MeteredGuardMigration, /v_expected_fare\s*:=\s*greatest\(v_raw_fare,\s*v_policy\.metered_minimum_fare_minor\)/, 'historical v3 metered guard was removed');
+expectMatch(currentRideFarePolicy, /v_open_bid_minimum\s*:=\s*v_policy\.minimum_fare_minor/, 'OPEN_BID floor is not enforced by the active v4 RPC');
+expectMatch(currentRideFarePolicy, /v_open_bid_minimum\s*:=\s*ceil\(\(v_policy\.minimum_fare_minor::numeric\s*\*\s*100\)\s*\/\s*500\)::bigint/, 'USD OPEN_BID floor does not follow the Costa Rica reference');
 
 const policyMarker = [
   fixture.marketId,
   fixture.serviceCategoryId,
-  fixture.rateCardVersion,
+  2,
   fixture.currency,
   fixture.baseFareMinor,
   fixture.distanceRateMinorPerKm,
   fixture.timeRateMinorPerMinute,
-  fixture.minimumFareMinor,
+  0,
   fixture.bookingFeeMinor,
   fixture.platformCommissionBasisPoints,
 ].join('|');
@@ -94,8 +100,9 @@ expectMatch(
   /VALUES \( 'CR_GAM', 'STD_RIDE', 2, 'CRC', 0, 300, 1000, 60, 60, 0, 0, 0, 0, 10000, TRUE \)/,
   'canonical SQL rate-card values drifted',
 );
+expectMatch(currentRideFarePolicy, /minimum_fare_minor\s*=\s*excluded\.minimum_fare_minor[\s\S]*metered_minimum_fare_minor\s*=\s*excluded\.metered_minimum_fare_minor/, 'active rate card does not enforce both ₡900 fare floors');
 expectMatch(commissionMigration, new RegExp(`commission_basis_points',\\s*${fixture.platformCommissionBasisPoints}`), 'server commission drifted from canonical 5%');
 
-const canonical = `currency=${fixture.currency};decimalPlaces=${crcDecimals};base=${fixture.baseFareMinor};distancePerKm=${androidDistance};timePerMinute=${androidTime};commissionBps=${fixture.platformCommissionBasisPoints};rateCardVersion=${fixture.rateCardVersion}`;
+const canonical = `currency=${fixture.currency};decimalPlaces=${crcDecimals};base=${fixture.baseFareMinor};distancePerKm=${androidDistance};timePerMinute=${androidTime};minimum=${minimumFare};meteredMinimum=${meteredMinimumFare};commissionBps=${fixture.platformCommissionBasisPoints};rateCardVersion=${fixture.rateCardVersion}`;
 console.log(`[OK] ${fixture.label}`);
 console.log(`  canonical: ${canonical}`);

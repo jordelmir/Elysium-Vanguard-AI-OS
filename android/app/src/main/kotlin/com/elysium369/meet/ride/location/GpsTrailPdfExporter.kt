@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.elysium369.meet.ride.observability.RideObservability
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -73,11 +74,22 @@ object GpsTrailPdfExporter {
                 file = file,
                 integrityHash = trail.integrityHash,
                 pointCount = trail.points.size,
-            )
+            ).also {
+                RideObservability.event(
+                    "ride_trail_pdf_export",
+                    outcome = "SUCCEEDED",
+                    count = it.pointCount,
+                    detail = "pdf_exported",
+                )
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            android.util.Log.e("GpsTrailPdfExporter", "Failed to export PDF: ${e.message}", e)
+            RideObservability.event(
+                "ride_trail_pdf_export",
+                outcome = "FAILED",
+                detail = "local_write_failure",
+            )
             null
         }
     }

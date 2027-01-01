@@ -14,6 +14,7 @@ import androidx.work.workDataOf
 import com.elysium369.meet.communications.DeviceMessageCipher
 import com.elysium369.meet.communications.LocalCipherPayload
 import com.elysium369.meet.data.remote.SupabaseModule
+import com.elysium369.meet.ride.observability.RideObservability
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import io.github.jan.supabase.gotrue.auth
@@ -44,28 +45,35 @@ class RideLocationBreadcrumbWorker @AssistedInject constructor(
 ) : CoroutineWorker(appContext, workerParameters) {
     override suspend fun doWork(): Result {
         val tripId = inputData.getString(KEY_TRIP_ID)?.takeIf { it.isNotBlank() }
-            ?: return Result.failure()
+            ?: return reject("no_trip_id")
         val sequence = inputData.getLong(KEY_SEQUENCE, -1L).takeIf { it > 0L }
-            ?: return Result.failure()
-        val ciphertext = inputData.getString(KEY_CIPHERTEXT) ?: return Result.failure()
-        val nonce = inputData.getString(KEY_NONCE) ?: return Result.failure()
+            ?: return reject("invalid_payload", tripId)
+        val ciphertext = inputData.getString(KEY_CIPHERTEXT) ?: return reject("invalid_payload", tripId)
+        val nonce = inputData.getString(KEY_NONCE) ?: return reject("invalid_payload", tripId)
         if (SupabaseModule.client.auth.currentUserOrNull() == null) {
             // Exact GPS is principal-bound; retrying without a session can
             // retain sensitive samples indefinitely and cannot become valid.
-            return Result.failure()
+            return reject("auth_required", tripId)
         }
 
+        val startedAt = System.currentTimeMillis()
+        RideObservability.event(
+            "ride_breadcrumb_upload_started",
+            requestId = tripId,
+            outcome = "STARTED",
+            detail = "breadcrumb_uploaded",
+        )
         val sample = runCatching {
             val plaintext = cipher.decrypt(
                 LocalCipherPayload(ciphertextBase64 = ciphertext, nonceBase64 = nonce),
                 associatedData(tripId, sequence),
             )
             JSON.decodeFromString<RideLocationBreadcrumb>(plaintext)
-        }.getOrElse { return Result.failure() }
+        }.getOrElse { return reject("decrypt_failed", tripId) }
 
         if (sample.latitude !in -90.0..90.0 || sample.longitude !in -180.0..180.0 ||
             sample.accuracyMeters !in 0f..500f || sample.capturedAtEpochMs <= 0L
-        ) return Result.failure()
+        ) return reject("invalid_sample", tripId)
 
         return runCatching {
             SupabaseModule.client.postgrest.rpc(
@@ -82,11 +90,40 @@ class RideLocationBreadcrumbWorker @AssistedInject constructor(
                 },
             )
         }.fold(
-            onSuccess = { Result.success() },
+            onSuccess = {
+                RideObservability.event(
+                    "ride_breadcrumb_upload_result",
+                    requestId = tripId,
+                    outcome = "SUCCEEDED",
+                    count = sequence.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                    detail = "breadcrumb_uploaded",
+                    latencyMs = System.currentTimeMillis() - startedAt,
+                )
+                Result.success()
+            },
             onFailure = {
-                if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
+                val retry = runAttemptCount < MAX_ATTEMPTS
+                RideObservability.event(
+                    "ride_breadcrumb_upload_result",
+                    requestId = tripId,
+                    outcome = if (retry) "PENDING" else "FAILED",
+                    count = runAttemptCount,
+                    detail = if (retry) "breadcrumb_retry" else "breadcrumb_failed",
+                    latencyMs = System.currentTimeMillis() - startedAt,
+                )
+                if (retry) Result.retry() else Result.failure()
             },
         )
+    }
+
+    private fun reject(detail: String, tripId: String? = null): Result {
+        RideObservability.event(
+            "ride_breadcrumb_upload_result",
+            outcome = "REJECTED",
+            requestId = tripId,
+            detail = detail,
+        )
+        return Result.failure()
     }
 
     companion object {

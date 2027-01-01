@@ -30,7 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.elysium369.meet.core.money.Money
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ui.theme.MeetColors
 
 @Composable
@@ -352,10 +352,9 @@ fun DriverTurnByTurnNavigationOverlay(
 
 @Composable
 fun DriverEarningsBottomSheet(
-    todayEarnings: Long = 0L,
-    weekEarnings: Long = 0L,
-    monthEarnings: Long = 0L,
-    todayTips: Long = 0L,
+    todayEarningsByCurrency: Map<String, Long> = emptyMap(),
+    todayTipsByCurrency: Map<String, Long> = emptyMap(),
+    todayCommissionByCurrency: Map<String, Long> = emptyMap(),
     tripsToday: Int = 0,
     onDismiss: () -> Unit,
 ) {
@@ -403,12 +402,29 @@ fun DriverEarningsBottomSheet(
                         border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.3f))
                     ) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Hoy", style = MaterialTheme.typography.labelMedium, color = MeetColors.textSecondary)
-                            Text(Money.ofCrc(todayEarnings).formatted(), style = MaterialTheme.typography.headlineMedium, color = MeetColors.neonGreen, fontWeight = FontWeight.Bold)
-                            Text("$tripsToday viajes completados", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
-                            if (todayTips > 0L) {
-                                Text("Propinas: ${Money.ofCrc(todayTips).formatted()}", style = MaterialTheme.typography.bodySmall, color = MeetColors.neonGreen.copy(alpha = 0.7f))
+                            Text("Hoy · liquidaciones confirmadas", style = MaterialTheme.typography.labelMedium, color = MeetColors.textSecondary)
+                            if (todayEarningsByCurrency.isEmpty()) {
+                                Text("Sin liquidaciones confirmadas hoy", style = MaterialTheme.typography.titleMedium, color = MeetColors.textMuted)
+                            } else {
+                                todayEarningsByCurrency.toSortedMap().forEach { (currency, amountMinor) ->
+                                    Text(
+                                        RideFarePresentation.formatMinor(amountMinor, currency),
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        color = MeetColors.neonGreen,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    val commission = todayCommissionByCurrency[currency] ?: 0L
+                                    if (commission > 0L) {
+                                        Text("Comisión estimada: ${RideFarePresentation.formatMinor(commission, currency)}", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                                    }
+                                    val tips = todayTipsByCurrency[currency] ?: 0L
+                                    if (tips > 0L) {
+                                        Text("Propinas: ${RideFarePresentation.formatMinor(tips, currency)}", style = MaterialTheme.typography.bodySmall, color = MeetColors.neonGreen.copy(alpha = 0.7f))
+                                    }
+                                }
                             }
+                            Text("$tripsToday viajes con liquidación confirmada", style = MaterialTheme.typography.bodySmall, color = MeetColors.textSecondary)
+                            Text("Estimación neta después de comisión; no descuenta combustible ni costos del vehículo.", style = MaterialTheme.typography.bodySmall, color = MeetColors.textMuted)
                         }
                     }
 
@@ -416,13 +432,13 @@ fun DriverEarningsBottomSheet(
                         Card(modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MeetColors.cardBackground)) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text("Esta semana", style = MaterialTheme.typography.labelSmall, color = MeetColors.textSecondary)
-                                Text(Money.ofCrc(weekEarnings).formatted(), style = MaterialTheme.typography.titleSmall, color = MeetColors.textPrimary, fontWeight = FontWeight.Bold)
+                                Text("Aún no disponible", style = MaterialTheme.typography.titleSmall, color = MeetColors.textMuted, fontWeight = FontWeight.Bold)
                             }
                         }
                         Card(modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MeetColors.cardBackground)) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text("Este mes", style = MaterialTheme.typography.labelSmall, color = MeetColors.textSecondary)
-                                Text(Money.ofCrc(monthEarnings).formatted(), style = MaterialTheme.typography.titleSmall, color = MeetColors.textPrimary, fontWeight = FontWeight.Bold)
+                                Text("Aún no disponible", style = MaterialTheme.typography.titleSmall, color = MeetColors.textMuted, fontWeight = FontWeight.Bold)
                             }
                         }
                     }

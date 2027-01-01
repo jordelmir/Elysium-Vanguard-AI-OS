@@ -26,14 +26,25 @@ class RideFareEngineTest {
 
         assertEquals(1L, quote.distanceFareMinor)
         assertEquals(1L, quote.timeFareMinor)
-        assertEquals(1_000L, quote.estimatedTotalMinor)
+        assertEquals(900L, quote.estimatedTotalMinor)
     }
 
     @Test
-    fun `metered fare stays at minimum until raw total exceeds it`() {
-        assertEquals(1_000L, RideFareEngine.quoteCostaRica(0, 0).estimatedTotalMinor)
-        assertEquals(1_000L, RideFareEngine.quoteCostaRica(3_000, 100).estimatedTotalMinor)
-        assertEquals(1_001L, RideFareEngine.quoteCostaRica(3_000, 101).estimatedTotalMinor)
+    fun `metered fare adds distance and time from zero then applies minimum`() {
+        val belowFloor = RideFareEngine.quoteCostaRica(1_000, 60)
+        assertEquals(300L, belowFloor.distanceFareMinor)
+        assertEquals(60L, belowFloor.timeFareMinor)
+        assertEquals(900L, belowFloor.estimatedTotalMinor)
+
+        val atFloor = RideFareEngine.quoteCostaRica(3_000, 0)
+        assertEquals(900L, atFloor.distanceFareMinor)
+        assertEquals(0L, atFloor.timeFareMinor)
+        assertEquals(900L, atFloor.estimatedTotalMinor)
+
+        val aboveFloor = RideFareEngine.quoteCostaRica(3_000, 1)
+        assertEquals(900L, aboveFloor.distanceFareMinor)
+        assertEquals(1L, aboveFloor.timeFareMinor)
+        assertEquals(901L, aboveFloor.estimatedTotalMinor)
     }
 
     @Test

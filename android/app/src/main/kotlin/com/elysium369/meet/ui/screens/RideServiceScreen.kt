@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -80,10 +81,15 @@ import com.elysium369.meet.ride.wallet.SinpeReceiptParser
 import com.elysium369.meet.ride.wallet.ParsedSinpeReceipt
 import com.elysium369.meet.BuildConfig
 import com.elysium369.meet.core.money.Money as CoreMoney
-import com.elysium369.meet.ride.domain.RidePaymentMethod
+import com.elysium369.meet.ride.payment.RidePaymentMethod
 import com.elysium369.meet.ride.domain.RideFareBidPolicy
 import com.elysium369.meet.ride.domain.RideFareEngine
 import com.elysium369.meet.ride.domain.RideFareMode
+import com.elysium369.meet.ride.domain.RideFarePresentation
+import com.elysium369.meet.ride.domain.RidePickupSelectionPolicy
+import com.elysium369.meet.ride.domain.RideLifecycleGuide
+import com.elysium369.meet.ride.domain.RideLifecycleTimelineState
+import com.elysium369.meet.ride.domain.RideRequestViewerCountState
 import com.elysium369.meet.ride.domain.RideActorRole
 import com.elysium369.meet.ride.domain.RideArrivalPolicy
 import com.elysium369.meet.ride.domain.RideStopSnapshot
@@ -105,10 +111,17 @@ import com.elysium369.meet.ride.map.resilientRidePlaceSearchProvider
 import com.elysium369.meet.ride.map.resilientRideRoutingProvider
 import com.elysium369.meet.ride.domain.RideVerificationPolicy
 import com.elysium369.meet.ride.domain.RidePassengerPreferences
+import com.elysium369.meet.ride.domain.RideBookingAssistantAction
+import com.elysium369.meet.ride.domain.RideBookingAssistantFeedback
+import com.elysium369.meet.ride.domain.RideBookingAssistantQuickActions
+import com.elysium369.meet.ride.domain.RideBookingAssistantStep
+import com.elysium369.meet.ride.domain.RideRequestSubmissionResult
+import com.elysium369.meet.ride.domain.RideBookingLocationTarget
 import com.elysium369.meet.ride.domain.PassengerPreferencesSelector
 import com.elysium369.meet.ride.domain.RideDriverPresencePolicy
 import com.elysium369.meet.ride.domain.RideDispatchExpiryPolicy
 import com.elysium369.meet.ride.driver.RideDriverFeedPolicy
+import com.elysium369.meet.ride.dispatch.RideExposureTracker
 import com.elysium369.meet.ride.data.RideProjectionConnectionState
 import com.elysium369.meet.ride.traffic.RideRoadIncidentType
 import com.elysium369.meet.ride.traffic.RideRoadSide
@@ -117,6 +130,8 @@ import com.elysium369.meet.ride.traffic.RideCollaborativeEtaEstimator
 import com.elysium369.meet.ride.traffic.RideEtaEvidenceLevel
 import com.elysium369.meet.ride.traffic.RideEtaSegment
 import com.elysium369.meet.ride.notification.RideNotificationCoordinator
+import com.elysium369.meet.ride.notification.RideNotificationAudience
+import com.elysium369.meet.ride.observability.RideObservability
 import com.elysium369.meet.ride.data.remote.PlatformTrustCenterGateway
 import com.elysium369.meet.ride.data.remote.RideDispatchGateway
 import com.elysium369.meet.ride.data.remote.RideDriverPerformance
@@ -205,6 +220,7 @@ fun RideServiceScreen(
     }
     val driverMode by viewModel.rideDriverMode.collectAsState()
     val activeRide by viewModel.activeRideRequest.collectAsState()
+    val driverLifecycleTimeline by viewModel.rideLifecycleTimeline.collectAsState()
     val allRides by viewModel.rideRequests.collectAsState()
     val projectionConnectionState by viewModel.rideProjectionConnectionState.collectAsState()
     val driverVerification by viewModel.driverVerification.collectAsState()
@@ -248,6 +264,13 @@ fun RideServiceScreen(
         val rId = effectiveActiveRide?.requestId
         if (rId != null) {
             viewModel.observeRideCalls(rId, if (driverMode) "DRIVER" else "PASSENGER")
+        }
+    }
+    DisposableEffect(viewModel, driverMode, effectiveActiveRide?.requestId) {
+        val requestId = effectiveActiveRide?.requestId?.takeIf { driverMode }
+        if (requestId != null) viewModel.startRideLifecycleTimeline(requestId)
+        onDispose {
+            if (requestId != null) viewModel.stopRideLifecycleTimeline(requestId)
         }
     }
     var showInRideChat by rememberSaveable { mutableStateOf(false) }
@@ -606,6 +629,9 @@ fun RideServiceScreen(
                     currentLatitude = currentGps?.latitude,
                     currentLongitude = currentGps?.longitude,
                     currentAccuracy = currentGps?.accuracy,
+                    timeline = driverLifecycleTimeline.takeIf {
+                        it.requestId == effectiveActiveRide.requestId
+                    } ?: RideLifecycleTimelineState(requestId = effectiveActiveRide.requestId),
                 )
             } else if (!driverMode && effectiveActiveRide != null) {
                 ActiveRidePanel(
@@ -1138,8 +1164,11 @@ fun PassengerDashboard(
     onOpenMessages: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val passengerDashboardDriverMode by viewModel.rideDriverMode.collectAsState()
     val currentLocale = rememberRideJavaLocale()
     val currentGps by viewModel.currentGpsLocation.collectAsState()
+    val gpsLocationUpdate by viewModel.currentGpsLocationUpdate.collectAsState()
+    val bookingAssistantState by viewModel.rideBookingAssistantState.collectAsState()
     val allRides by viewModel.rideRequests.collectAsState()
     val draftPrincipal by viewModel.activePrincipal.collectAsState()
     val draftOwner = remember(draftPrincipal) { viewModel.currentUserId }
@@ -1147,6 +1176,10 @@ fun PassengerDashboard(
         val owner = draftOwner?.replace(Regex("[^A-Za-z0-9_-]"), "_") ?: "signed_out"
         context.getSharedPreferences("elysium_ride_draft_$owner", Context.MODE_PRIVATE)
     }
+    val passengerNotifications = remember(context, draftOwner) {
+        RideNotificationCoordinator(context, draftOwner)
+    }
+    val projectionConnectionState by viewModel.rideProjectionConnectionState.collectAsState()
 
     var destAddress by rememberSaveable(draftOwner) {
         mutableStateOf(draftPreferences.getString("dest_address", "").orEmpty())
@@ -1165,15 +1198,35 @@ fun PassengerDashboard(
     var destinationSearchFailed by remember { mutableStateOf(false) }
     var pinTarget by remember { mutableStateOf<RidePinTarget?>(null) }
     var pickupAddress by rememberSaveable(draftOwner) {
-        mutableStateOf(draftPreferences.getString("pickup_address", "").orEmpty())
+        mutableStateOf(
+            if (draftPreferences.getString("pickup_source", "") == "GPS") ""
+            else draftPreferences.getString("pickup_address", "").orEmpty(),
+        )
     }
     var pickupPlaceId by rememberSaveable(draftOwner) {
         mutableStateOf(draftPreferences.getString("pickup_place_id", null))
     }
+    var pickupSource by rememberSaveable(draftOwner) {
+        mutableStateOf(draftPreferences.getString("pickup_source", "").orEmpty())
+    }
     var pickupSuggestions by remember { mutableStateOf(emptyList<RidePlaceSuggestion>()) }
     var pickupSearchLoading by remember { mutableStateOf(false) }
     var pickupSearchFailed by remember { mutableStateOf(false) }
-    var pickupPin by remember { mutableStateOf<RideGeoPoint?>(null) }
+    var pickupPin by remember(draftOwner) {
+        val savedSource = draftPreferences.getString("pickup_source", "").orEmpty()
+        val savedLatitude = draftPreferences.getString("pickup_lat", null)?.toDoubleOrNull()
+        val savedLongitude = draftPreferences.getString("pickup_lng", null)?.toDoubleOrNull()
+        val savedPin = if (RidePickupSelectionPolicy.shouldPersistPin(savedSource) &&
+            savedLatitude != null && savedLongitude != null
+        ) {
+            rideGeoPointOrNull(savedLatitude, savedLongitude, null, System.currentTimeMillis())
+        } else null
+        mutableStateOf(savedPin)
+    }
+    var gpsPickupCaptureRequestId by remember { mutableLongStateOf(0L) }
+    var gpsPickupCaptureBaselineRevision by remember { mutableLongStateOf(0L) }
+    var gpsPickupCaptureSource by remember { mutableStateOf("button") }
+    var gpsPickupCaptureMessage by remember { mutableStateOf<String?>(null) }
     var pendingMapPin by remember { mutableStateOf<RideGeoPoint?>(null) }
     var stops by remember { mutableStateOf(emptyList<RideStopSnapshot>()) }
     var paymentMethod by rememberSaveable(draftOwner) {
@@ -1209,11 +1262,49 @@ fun PassengerDashboard(
     }
     val savedPlacesStore = remember(context) { RideSavedPlacesStore(context) }
     var savedPlaces by remember(savedPlacesOwner) { mutableStateOf(savedPlacesStore.load(savedPlacesOwner)) }
-
-    var offerPrice by rememberSaveable(draftOwner) {
-        mutableDoubleStateOf(draftPreferences.getString("offer_price", null)?.toDoubleOrNull() ?: 2_400.0)
+    LaunchedEffect(savedPlaces, savedPlacesOwner, pickupSource, pickupPin, pickupPlaceId) {
+        if (pickupPin != null || pickupSource.isBlank() || pickupSource == "GPS") return@LaunchedEffect
+        val savedSlot = pickupSource.removePrefix("SAVED_")
+            .takeIf { pickupSource.startsWith("SAVED_") }
+        val savedPlace = savedSlot?.let { slot ->
+            savedPlaces.firstOrNull { it.slot.equals(slot, ignoreCase = true) }
+        }
+        if (savedPlace != null) {
+            pickupPin = rideGeoPointOrNull(
+                savedPlace.latitude,
+                savedPlace.longitude,
+                null,
+                System.currentTimeMillis(),
+            )
+            pickupAddress = savedPlace.address
+            pickupPlaceId = savedPlace.providerId
+            return@LaunchedEffect
+        }
+        // Older drafts kept a place ID but not the coordinate pin. Re-run place
+        // search so the passenger must select a real result before continuing.
+        if (pickupPlaceId != null || pickupSource in setOf("MAP", "SEARCH") || savedSlot != null) {
+            pickupPlaceId = null
+            pickupSource = "SEARCH"
+            pickupSuggestions = emptyList()
+        }
     }
+
     var isUsd by rememberSaveable(draftOwner) { mutableStateOf(draftPreferences.getBoolean("is_usd", false)) }
+    var offerPriceMinor by rememberSaveable(draftOwner) {
+        val currency = if (isUsd) "USD" else "CRC"
+        val canonical = draftPreferences.getLong("offer_price_minor", -1L)
+        val legacy = draftPreferences.getString("offer_price", null)?.toDoubleOrNull() ?: 2_400.0
+        val legacyMinor = if (isUsd) (legacy / 5.0).toLong() else legacy.toLong()
+        mutableLongStateOf(RideFareBidPolicy.normalizeMinor(canonical.takeIf { it > 0L } ?: legacyMinor, currency))
+    }
+    var offerPriceInput by rememberSaveable(draftOwner) { mutableStateOf("") }
+    val offerCurrency = if (isUsd) "USD" else "CRC"
+    val parsedOfferPriceMinor = RideFarePresentation.parseAmountInputToMinor(offerPriceInput, offerCurrency)
+    val effectiveOfferPriceMinor = parsedOfferPriceMinor
+        ?.takeIf { it >= RideFareBidPolicy.minimumMinor(offerCurrency) }
+    LaunchedEffect(offerPriceMinor, isUsd) {
+        offerPriceInput = RideFarePresentation.amountInputFromMinor(offerPriceMinor, if (isUsd) "USD" else "CRC")
+    }
     var fareMode by rememberSaveable(draftOwner) {
         mutableStateOf(
             runCatching {
@@ -1229,10 +1320,88 @@ fun PassengerDashboard(
     var guestPhoneE164 by rememberSaveable(draftOwner) { mutableStateOf("") }
     var passengerPreferences by remember(draftOwner) { mutableStateOf(RidePassengerPreferences()) }
 
+    fun requestGpsPickupCapture(source: String) {
+        if (gpsPickupCaptureRequestId != 0L) return
+        val step = viewModel.rideBookingAssistantState.value.step
+        if (step == RideBookingAssistantStep.ASKING_PICKUP) {
+            viewModel.setRideBookingAssistantStep(RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION)
+        }
+        gpsPickupCaptureSource = source
+        gpsPickupCaptureBaselineRevision = gpsLocationUpdate.revision
+        gpsPickupCaptureRequestId = System.currentTimeMillis().coerceAtLeast(1L)
+        gpsPickupCaptureMessage = "Obteniendo una ubicación GPS reciente…"
+        RideObservability.event("gps_pickup_capture_requested", detail = source)
+        viewModel.detectCurrentLocation(context)
+    }
+
+    LaunchedEffect(gpsPickupCaptureRequestId, gpsLocationUpdate.revision) {
+        val requestId = gpsPickupCaptureRequestId
+        if (requestId == 0L || gpsLocationUpdate.revision <= gpsPickupCaptureBaselineRevision) return@LaunchedEffect
+        val gps = gpsLocationUpdate.location
+        val ageMs = gps?.let { System.currentTimeMillis() - it.timestamp }
+        val point = gps?.takeIf {
+            it.latitude.isFinite() && it.latitude in -90.0..90.0 &&
+                it.longitude.isFinite() && it.longitude in -180.0..180.0 &&
+                (it.latitude != 0.0 || it.longitude != 0.0) &&
+                it.accuracy > 0f && it.accuracy <= 100f &&
+                ageMs != null && ageMs in 0L..30_000L
+        }?.let {
+            rideGeoPointOrNull(it.latitude, it.longitude, it.accuracy, it.timestamp.coerceAtLeast(0L))
+        }
+        if (gps == null || point == null) {
+            gpsPickupCaptureMessage = "No recibí una señal GPS reciente y precisa. Revisa el permiso y vuelve a actualizar."
+            gpsPickupCaptureRequestId = 0L
+            RideObservability.event("gps_pickup_capture_failed", outcome = "REJECTED", detail = "location_stale")
+            if (viewModel.rideBookingAssistantState.value.step == RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION) {
+                viewModel.reportRideBookingAssistantFeedback(
+                    RideBookingAssistantFeedback.PlaceSelectionUnavailable(
+                        RideBookingLocationTarget.PICKUP,
+                        gpsPickupCaptureMessage.orEmpty(),
+                    ),
+                )
+            }
+            return@LaunchedEffect
+        }
+
+        val label = sanitizeGpsAddress(gps.addressName).ifBlank { "Ubicación GPS actual" }
+        pickupAddress = ""
+        pickupPlaceId = null
+        pickupPin = point
+        pickupSource = "GPS"
+        pickupSuggestions = emptyList()
+        gpsPickupCaptureMessage = "Recogida fijada con GPS · precisión ${gps.accuracy.toInt()} m"
+        gpsPickupCaptureRequestId = 0L
+        RideObservability.event("gps_pickup_selected", outcome = "SUCCEEDED", detail = "gps_current")
+        if (viewModel.rideBookingAssistantState.value.step == RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION) {
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.PlaceSelected(RideBookingLocationTarget.PICKUP, label),
+            )
+        }
+    }
+
+    LaunchedEffect(gpsPickupCaptureRequestId) {
+        val requestId = gpsPickupCaptureRequestId
+        if (requestId == 0L) return@LaunchedEffect
+        delay(15_000L)
+        if (gpsPickupCaptureRequestId == requestId) {
+            gpsPickupCaptureRequestId = 0L
+            gpsPickupCaptureMessage = "No llegó una ubicación GPS a tiempo. Comprueba la señal y vuelve a intentar."
+            RideObservability.event("gps_pickup_capture_failed", outcome = "FAILED", detail = "timeout")
+            if (viewModel.rideBookingAssistantState.value.step == RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION) {
+                viewModel.reportRideBookingAssistantFeedback(
+                    RideBookingAssistantFeedback.PlaceSelectionUnavailable(
+                        RideBookingLocationTarget.PICKUP,
+                        gpsPickupCaptureMessage.orEmpty(),
+                    ),
+                )
+            }
+        }
+    }
+
     LaunchedEffect(
         destAddress, destLatitude, destLongitude, destinationPlaceId,
-        pickupAddress, pickupPlaceId,
-        paymentMethod, offerPrice, isUsd, fareMode,
+        pickupAddress, pickupPlaceId, pickupSource,
+        paymentMethod, offerPriceMinor, isUsd, fareMode,
     ) {
         draftPreferences.edit {
             putString("dest_address", destAddress)
@@ -1240,11 +1409,31 @@ fun PassengerDashboard(
             putString("dest_lng", destLongitude.toString())
             if (destinationPlaceId == null) remove("dest_place_id")
             else putString("dest_place_id", destinationPlaceId)
-            putString("pickup_address", pickupAddress)
-            if (pickupPlaceId == null) remove("pickup_place_id")
-            else putString("pickup_place_id", pickupPlaceId)
+            if (pickupSource == "GPS") {
+                // Preserve the choice, not an old address or an exact location point.
+                putString("pickup_address", "")
+                remove("pickup_place_id")
+            } else {
+                putString("pickup_address", pickupAddress)
+                if (pickupPlaceId == null) remove("pickup_place_id")
+                else putString("pickup_place_id", pickupPlaceId)
+            }
+            putString("pickup_source", pickupSource)
+            if (RidePickupSelectionPolicy.shouldPersistPin(pickupSource) && pickupPin != null) {
+                putString("pickup_lat", pickupPin!!.latitude.toString())
+                putString("pickup_lng", pickupPin!!.longitude.toString())
+            } else {
+                // Exact GPS coordinates are never retained in the booking draft.
+                remove("pickup_lat")
+                remove("pickup_lng")
+            }
             putString("payment_method", paymentMethod.name)
-            putString("offer_price", offerPrice.toString())
+            putLong("offer_price_minor", offerPriceMinor)
+            // Keep the previous draft field readable by older app versions.
+            val legacyPrice = if (isUsd) {
+                offerPriceMinor.coerceAtMost(Long.MAX_VALUE / 5L) * 5L
+            } else offerPriceMinor
+            putString("offer_price", legacyPrice.toString())
             putBoolean("is_usd", isUsd)
             putString("fare_mode", fareMode.name)
         }
@@ -1280,9 +1469,62 @@ fun PassengerDashboard(
             )
         }
         if (active.size > 1) {
-            android.util.Log.e("ElysiumRides", "CONSISTENCY_VIOLATION: ${active.size} active rides for passenger $myPassengerIds — using most recent")
+            RideObservability.event("passenger_active_ride_conflict", outcome = "FAILED", count = active.size, detail = "role_mismatch")
         }
         active.maxByOrNull { it.createdAt }
+    }
+
+    LaunchedEffect(
+        passengerDashboardDriverMode,
+        activeRideForPassenger?.requestId,
+        activeRideForPassenger?.serverState,
+        activeRideForPassenger?.serverVersion,
+        activeRideForPassenger?.assignedDriverId,
+    ) {
+        val ride = activeRideForPassenger
+        if (!passengerDashboardDriverMode && ride != null) viewModel.observeRideRequestViewerCount(ride)
+        else viewModel.stopRideRequestViewerCountSync()
+    }
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.stopRideRequestViewerCountSync() }
+    }
+
+    val latestPassengerProjection = remember(userRides) { userRides.maxByOrNull { it.createdAt } }
+    var passengerNotificationProjectionInitialized by remember(draftOwner) { mutableStateOf(false) }
+    var observedPassengerProjection by remember(draftOwner) { mutableStateOf("") }
+    LaunchedEffect(
+        latestPassengerProjection?.requestId,
+        latestPassengerProjection?.serverState,
+        latestPassengerProjection?.serverVersion,
+        projectionConnectionState,
+    ) {
+        if (projectionConnectionState != RideProjectionConnectionState.LIVE) return@LaunchedEffect
+        val ride = latestPassengerProjection
+        val key = ride?.let { "${it.requestId}:${it.serverState}:${it.serverVersion}" } ?: "none"
+        if (!passengerNotificationProjectionInitialized) {
+            observedPassengerProjection = key
+            passengerNotificationProjectionInitialized = true
+            return@LaunchedEffect
+        }
+        if (key != observedPassengerProjection && ride != null && ride.serverVersion > 0L) {
+            val state = ride.serverState?.takeIf(String::isNotBlank) ?: run {
+                observedPassengerProjection = key
+                return@LaunchedEffect
+            }
+            RideObservability.event(
+                "incoming_ride_projection",
+                outcome = "SUCCEEDED",
+                requestId = ride.requestId,
+                detail = "server_projection",
+            )
+            passengerNotifications.notifyAuthoritativeRideState(
+                tripId = ride.requestId,
+                audience = RideNotificationAudience.PASSENGER,
+                serverState = state,
+                serverVersion = ride.serverVersion,
+            )
+        }
+        observedPassengerProjection = key
     }
 
     var passengerModeTab by rememberSaveable { mutableIntStateOf(if (activeRideForPassenger != null) 1 else 0) }
@@ -1376,12 +1618,21 @@ fun PassengerDashboard(
         }
     }
 
+    LaunchedEffect(bookingAssistantState.step) {
+        RideObservability.event(
+            "booking_step_changed",
+            detail = bookingAssistantState.step.name.lowercase(),
+        )
+    }
+
     LaunchedEffect(destAddress, destinationPlaceId, currentGps) {
         if (destinationPlaceId != null || destAddress.trim().length < 3) {
             destinationSuggestions = emptyList()
             return@LaunchedEffect
         }
         delay(350)
+        val searchStartedAt = System.currentTimeMillis()
+        RideObservability.event("place_search_started", detail = "destination", count = destAddress.length)
         destinationSearchLoading = true
         destinationSearchFailed = false
         val searchResult = runCatching {
@@ -1395,14 +1646,23 @@ fun PassengerDashboard(
             .sortedBy { it.distanceKmFrom(currentGps?.latitude, currentGps?.longitude) ?: Double.MAX_VALUE }
         destinationSearchFailed = searchResult.isFailure
         destinationSearchLoading = false
+        RideObservability.event(
+            "place_search_completed",
+            outcome = if (searchResult.isFailure) "FAILED" else "SUCCEEDED",
+            count = destinationSuggestions.size,
+            detail = "destination",
+            latencyMs = System.currentTimeMillis() - searchStartedAt,
+        )
     }
 
-    LaunchedEffect(pickupAddress, pickupPlaceId, currentGps) {
-        if (pickupPlaceId != null || pickupAddress.trim().length < 3) {
+    LaunchedEffect(pickupAddress, pickupPlaceId, pickupPin, currentGps) {
+        if (pickupPlaceId != null || pickupPin != null || pickupAddress.trim().length < 3) {
             pickupSuggestions = emptyList()
             return@LaunchedEffect
         }
         delay(350)
+        val searchStartedAt = System.currentTimeMillis()
+        RideObservability.event("place_search_started", detail = "pickup", count = pickupAddress.length)
         pickupSearchLoading = true
         pickupSearchFailed = false
         val searchResult = runCatching {
@@ -1416,6 +1676,86 @@ fun PassengerDashboard(
             .sortedBy { it.distanceKmFrom(currentGps?.latitude, currentGps?.longitude) ?: Double.MAX_VALUE }
         pickupSearchFailed = searchResult.isFailure
         pickupSearchLoading = false
+        RideObservability.event(
+            "place_search_completed",
+            outcome = if (searchResult.isFailure) "FAILED" else "SUCCEEDED",
+            count = pickupSuggestions.size,
+            detail = "pickup",
+            latencyMs = System.currentTimeMillis() - searchStartedAt,
+        )
+    }
+
+    LaunchedEffect(
+        bookingAssistantState.step,
+        pickupAddress,
+        pickupPlaceId,
+        pickupPin,
+        pickupSearchLoading,
+        pickupSearchFailed,
+        pickupSuggestions,
+    ) {
+        if (
+            bookingAssistantState.step != RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION ||
+            pickupPlaceId != null || pickupPin != null || pickupAddress.trim().length < 3
+        ) return@LaunchedEffect
+        delay(500)
+        if (pickupSearchLoading) return@LaunchedEffect
+        if (pickupSuggestions.isEmpty()) {
+            val message = if (pickupSearchFailed) {
+                "No se pudo consultar el mapa para la recogida. Revisa la conexión o prueba otra dirección."
+            } else {
+                "No encontré una coincidencia para la recogida. Prueba con una dirección más específica."
+            }
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.PlaceSelectionUnavailable(
+                    RideBookingLocationTarget.PICKUP,
+                    message,
+                ),
+            )
+        } else {
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.PlaceOptions(
+                    RideBookingLocationTarget.PICKUP,
+                    pickupSuggestions.take(3).map(RidePlaceSuggestion::displayLabel),
+                ),
+            )
+        }
+    }
+
+    LaunchedEffect(
+        bookingAssistantState.step,
+        destAddress,
+        destinationPlaceId,
+        destinationSearchLoading,
+        destinationSearchFailed,
+        destinationSuggestions,
+    ) {
+        if (
+            bookingAssistantState.step != RideBookingAssistantStep.WAITING_FOR_DESTINATION_SELECTION ||
+            destinationPlaceId != null || destAddress.trim().length < 3
+        ) return@LaunchedEffect
+        delay(500)
+        if (destinationSearchLoading) return@LaunchedEffect
+        if (destinationSuggestions.isEmpty()) {
+            val message = if (destinationSearchFailed) {
+                "No se pudo consultar el mapa para el destino. Revisa la conexión o prueba otra dirección."
+            } else {
+                "No encontré una coincidencia para el destino. Prueba con un lugar y cantón."
+            }
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.PlaceSelectionUnavailable(
+                    RideBookingLocationTarget.DESTINATION,
+                    message,
+                ),
+            )
+        } else {
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.PlaceOptions(
+                    RideBookingLocationTarget.DESTINATION,
+                    destinationSuggestions.take(3).map(RidePlaceSuggestion::displayLabel),
+                ),
+            )
+        }
     }
 
     LaunchedEffect(
@@ -1464,6 +1804,8 @@ fun PassengerDashboard(
             capturedAtEpochMs = System.currentTimeMillis(),
         )
         if (pickup == null || destination == null) return@LaunchedEffect
+        val routeStartedAt = System.currentTimeMillis()
+        RideObservability.event("route_search_started", detail = "route")
         routeSearchLoading = true
         routeSearchFailed = false
         val result = runCatching {
@@ -1472,6 +1814,551 @@ fun PassengerDashboard(
         previewRoadRoute = result.getOrNull()
         routeSearchFailed = result.isFailure
         routeSearchLoading = false
+        RideObservability.event(
+            if (result.isFailure) "route_search_failed" else "route_search_completed",
+            outcome = if (result.isFailure) "FAILED" else "SUCCEEDED",
+            detail = "route",
+            latencyMs = System.currentTimeMillis() - routeStartedAt,
+        )
+    }
+
+    val assistantMeteredQuote = remember(previewRoadRoute) {
+        previewRoadRoute?.let { route ->
+            runCatching {
+                RideFareEngine.quoteCostaRica(
+                    distanceMeters = route.distanceMeters.toLong(),
+                    durationSeconds = route.durationSeconds.toLong(),
+                )
+            }.getOrNull()
+        }
+    }
+
+    fun blockRideRequest(message: String) {
+        RideObservability.event(
+            "ride_submission_blocked",
+            outcome = "REJECTED",
+            detail = "form_validation",
+        )
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        if (viewModel.rideBookingAssistantState.value.step in setOf(
+                RideBookingAssistantStep.CONFIRMING_REQUEST,
+                RideBookingAssistantStep.WAITING_FOR_SERVER,
+            )
+        ) {
+            viewModel.setRideBookingAssistantStep(RideBookingAssistantStep.CONFIRMING_REQUEST)
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.SubmissionBlocked(message),
+            )
+        }
+    }
+
+    fun prepareRideAssistantSummary() {
+        val verifiedPassenger = passengerVer
+        if (verifiedPassenger == null || !RideVerificationPolicy.grantsAccess(verifiedPassenger.status)) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "no_verified_passenger")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Para continuar, completa primero la verificación de pasajero en la pantalla de Viajes.",
+                ),
+            )
+            return
+        }
+        if (verifiedPassenger.phone.isBlank()) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "no_verified_phone")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Falta un teléfono verificado. Actualiza esos datos antes de publicar.",
+                ),
+            )
+            return
+        }
+        if (currentGps == null && pickupPin == null) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "missing_gps")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Elige una recogida GPS, guardada o fijada en el mapa antes de publicar.",
+                ),
+            )
+            return
+        }
+        if (paymentMethod !in setOf(RidePaymentMethod.CASH, RidePaymentMethod.SINPE_MOVIL)) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "invalid_payment")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Selecciona Efectivo o SINPE para continuar.",
+                ),
+            )
+            return
+        }
+        if (
+            requestingForSomeoneElse &&
+            (guestName.trim().isEmpty() || !guestPhoneE164.trim().matches(Regex("^\\+[1-9][0-9]{7,14}$")))
+        ) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "invalid_guest")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Completa el nombre y el teléfono internacional de quien viajará.",
+                ),
+            )
+            return
+        }
+        val pickupResolved = pickupPin != null || (pickupAddress.isBlank() && currentGps != null)
+        if (!pickupResolved) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "pickup_unresolved")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Selecciona el punto de recogida desde los resultados del mapa o elige un lugar guardado.",
+                ),
+            )
+            return
+        }
+        val destinationResolved = destinationPlaceId != null &&
+            destLatitude.isFinite() && destLongitude.isFinite() &&
+            destLatitude in -90.0..90.0 && destLongitude in -180.0..180.0 &&
+            !(destLatitude == 0.0 && destLongitude == 0.0)
+        if (!RideTripPlanPolicy.canDispatch(destinationResolved, stops)) {
+            RideObservability.event("ride_summary_blocked", outcome = "REJECTED", detail = "destination_unresolved")
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Selecciona el destino y cada parada desde resultados reales del mapa.",
+                ),
+            )
+            return
+        }
+        if (fareMode == RideFareMode.METERED_TIME_DISTANCE && assistantMeteredQuote == null) {
+            val message = when {
+                routeSearchLoading -> "Estoy esperando el cálculo de la ruta real antes de mostrar el estimado."
+                routeSearchFailed -> "No se pudo calcular la ruta. Revisa las ubicaciones e inténtalo de nuevo."
+                else -> "Todavía no hay una ruta calculada. Espera el resultado del mapa antes de confirmar."
+            }
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(ready = false, message = message),
+            )
+            return
+        }
+        if (fareMode == RideFareMode.OPEN_BID && effectiveOfferPriceMinor == null) {
+            viewModel.reportRideBookingAssistantFeedback(
+                RideBookingAssistantFeedback.RequestSummaryReady(
+                    ready = false,
+                    message = "Pon tu precio parte de ${RideFarePresentation.formatMinor(RideFareBidPolicy.minimumMinor(offerCurrency), offerCurrency)}. Ajusta la oferta a ese mínimo o a un monto mayor.",
+                ),
+            )
+            return
+        }
+
+        val pickupLabel = pickupAddress.trim().ifBlank {
+            when {
+                pickupSource == "GPS" -> sanitizeGpsAddress(currentGps?.addressName.orEmpty())
+                pickupPin != null -> "Punto fijado en el mapa"
+                else -> sanitizeGpsAddress(currentGps?.addressName.orEmpty())
+            }
+        }
+        val routeLabel = previewRoadRoute?.let { route ->
+            "${String.format(currentLocale, "%.1f", route.distanceMeters / 1_000.0)} km y " +
+                "${kotlin.math.ceil(route.durationSeconds / 60.0).toInt()} min estimados"
+        } ?: "ruta y tiempo todavía sin estimación disponible"
+        val fareLabel = when (fareMode) {
+            RideFareMode.METERED_TIME_DISTANCE ->
+                assistantMeteredQuote?.let { "${CoreMoney.ofCrc(it.estimatedTotalMinor).formatted()} estimados" }
+                    ?: "estimado pendiente"
+            RideFareMode.OPEN_BID -> "${RideFarePresentation.formatMinor(requireNotNull(effectiveOfferPriceMinor), offerCurrency)} de oferta"
+        }
+        val travelerLabel = if (requestingForSomeoneElse) guestName.trim() else "tú"
+        val preferenceLabels = passengerPreferences.toBadges().joinToString { it.label }
+            .ifBlank { "sin preferencias especiales" }
+        val paymentLabel = if (paymentMethod == RidePaymentMethod.CASH) "efectivo" else "SINPE Móvil"
+        val fareGuidance = when (fareMode) {
+            RideFareMode.METERED_TIME_DISTANCE ->
+                "La tarifa es estimada; la liquidación usa tiempo y distancia reales validados al completar."
+            RideFareMode.OPEN_BID ->
+                "Es Pon tu precio: un chofer puede aceptar o enviar una contraoferta que podrás revisar antes de aceptar."
+        }
+        val summary = "Resumen para ${travelerLabel}: recogida en ${pickupLabel.ifBlank { "GPS actual" }}; " +
+            "destino ${destAddress.trim()}; $routeLabel; $fareLabel; pago por $paymentLabel; " +
+            "$preferenceLabels. $fareGuidance " +
+            "¿Confirmas enviar la solicitud? Di sí para solicitar o cancelar."
+        viewModel.setRideBookingAssistantStep(RideBookingAssistantStep.CONFIRMING_REQUEST, summaryReady = true)
+        RideObservability.event("ride_summary_ready", outcome = "SUCCEEDED", detail = "summary")
+        viewModel.reportRideBookingAssistantFeedback(
+            RideBookingAssistantFeedback.RequestSummaryReady(ready = true, message = summary),
+        )
+    }
+
+    fun submitRideRequest(guidedSubmission: Boolean = false): Boolean {
+        RideObservability.event("ride_submission_started", detail = "submission_started")
+        val verifiedPassenger = passengerVer
+        if (verifiedPassenger == null || !RideVerificationPolicy.grantsAccess(verifiedPassenger.status)) {
+            blockRideRequest("Completa la verificación de identidad antes de solicitar")
+            return false
+        }
+        if (verifiedPassenger.phone.isBlank()) {
+            blockRideRequest("Falta un teléfono verificado")
+            return false
+        }
+        if (paymentMethod !in setOf(RidePaymentMethod.CASH, RidePaymentMethod.SINPE_MOVIL)) {
+            blockRideRequest("Selecciona Efectivo o SINPE antes de solicitar")
+            return false
+        }
+        val gps = currentGps
+        val selectedPickup = pickupPin
+        if (RidePickupSelectionPolicy.requiresGpsRefresh(
+                source = pickupSource,
+                capturedAtEpochMs = selectedPickup?.capturedAtEpochMs ?: gps?.timestamp,
+                nowEpochMs = System.currentTimeMillis(),
+            )
+        ) {
+            blockRideRequest("La ubicación GPS tiene más de 30 segundos. Actualízala y revisa otra vez el resumen antes de enviar.")
+            return false
+        }
+        if (selectedPickup == null) {
+            val gpsAgeMs = gps?.let { System.currentTimeMillis() - it.timestamp }
+            if (gps == null || gpsAgeMs == null || gpsAgeMs !in 0L..30_000L) {
+                blockRideRequest("Actualiza el GPS o fija una recogida guardada o en el mapa")
+                return false
+            }
+        }
+        if (destAddress.isBlank()) {
+            blockRideRequest("Por favor ingresa la dirección de destino")
+            return false
+        }
+        if (
+            requestingForSomeoneElse &&
+            (guestName.trim().isEmpty() || !guestPhoneE164.trim().matches(Regex("^\\+[1-9][0-9]{7,14}$")))
+        ) {
+            blockRideRequest("Indica el nombre y teléfono internacional de quien viajará")
+            return false
+        }
+        val destinationResolved = destinationPlaceId != null &&
+            destLatitude.isFinite() && destLongitude.isFinite() &&
+            destLatitude in -90.0..90.0 && destLongitude in -180.0..180.0 &&
+            !(destLatitude == 0.0 && destLongitude == 0.0)
+        if (!RideTripPlanPolicy.canDispatch(destinationResolved, stops)) {
+            blockRideRequest("Selecciona cada destino y parada desde resultados reales del mapa")
+            return false
+        }
+        val pickupResolved = selectedPickup != null || pickupAddress.isBlank()
+        if (!pickupResolved) {
+            blockRideRequest("Selecciona el punto de recogida desde resultados reales del mapa")
+            return false
+        }
+        val safePickupAddress = when {
+            pickupSource == "GPS" -> sanitizeGpsAddress(gps?.addressName.orEmpty()).ifBlank { "Ubicación GPS actual" }
+            pickupAddress.isNotBlank() -> pickupAddress.trim()
+            selectedPickup != null -> "Punto de recogida fijado por el pasajero"
+            else -> sanitizeGpsAddress(gps?.addressName.orEmpty())
+        }
+        val pickupPoint = selectedPickup ?: gps?.let {
+            rideGeoPointOrNull(
+                latitude = it.latitude,
+                longitude = it.longitude,
+                accuracyMeters = it.accuracy,
+                capturedAtEpochMs = it.timestamp.coerceAtLeast(0L),
+            )
+        }
+        if (pickupPoint == null) {
+            blockRideRequest("Selecciona una ubicación de recogida válida")
+            return false
+        }
+        val route = previewRoadRoute
+        if (fareMode == RideFareMode.METERED_TIME_DISTANCE && route == null) {
+            blockRideRequest("Espera el cálculo de la ruta para usar tiempo y distancia")
+            return false
+        }
+
+        val distance = route?.distanceMeters?.div(1_000.0) ?: 0.0
+        val durationMinutes = route?.durationSeconds
+            ?.div(60.0)
+            ?.let { kotlin.math.ceil(it) }
+            ?.toInt()
+            ?: 0
+        viewModel.createRideRequest(
+            passengerId = verifiedPassenger.passengerId,
+            passengerName = verifiedPassenger.fullName,
+            passengerPhone = verifiedPassenger.phone,
+            countryCode = if (selectedPickup == null) {
+                gps?.countryCode?.trim()?.uppercase()?.takeIf { it.matches(Regex("[A-Z]{2}")) } ?: "CR"
+            } else {
+                "CR"
+            },
+            pickupLat = pickupPoint.latitude,
+            pickupLng = pickupPoint.longitude,
+            pickupAddr = safePickupAddress,
+            pickupAcc = pickupPoint.accuracyMeters ?: if (pickupSource == "GPS") gps?.accuracy ?: 0f else 0f,
+            destLat = destLatitude,
+            destLng = destLongitude,
+            destAddr = destAddress,
+            priceOffer = if (fareMode == RideFareMode.METERED_TIME_DISTANCE) {
+                assistantMeteredQuote?.estimatedTotalMinor?.toDouble() ?: 0.0
+            } else RideFarePresentation.majorUnitsFromMinor(
+                requireNotNull(effectiveOfferPriceMinor),
+                offerCurrency,
+            ) ?: 0.0,
+            currency = if (fareMode == RideFareMode.METERED_TIME_DISTANCE) "CRC" else if (isUsd) "USD" else "CRC",
+            estDistance = distance,
+            estDuration = durationMinutes,
+            estimatedDistanceMeters = route?.distanceMeters?.toLong() ?: 0L,
+            estimatedDurationSeconds = route?.durationSeconds?.toLong() ?: 0L,
+            stopsJson = Json.encodeToString(stops),
+            paymentMethod = paymentMethod.name,
+            fareMode = fareMode,
+            guestName = guestName.takeIf { requestingForSomeoneElse },
+            guestPhoneE164 = guestPhoneE164.takeIf { requestingForSomeoneElse },
+            passengerPreferences = passengerPreferences,
+            offeredFareMinorOverride = effectiveOfferPriceMinor,
+            onSubmissionResult = { result: RideRequestSubmissionResult ->
+                if (result.queued) {
+                    draftPreferences.edit {
+                        putBoolean("passenger_is_waiting_for_drivers", true)
+                        putLong("passenger_request_submitted_at", System.currentTimeMillis())
+                    }
+                    passengerModeTab = 1
+                    if (guidedSubmission) {
+                        viewModel.setRideBookingAssistantStep(
+                            RideBookingAssistantStep.WAITING_FOR_SERVER,
+                            submittedAtEpochMs = result.createdAtEpochMs ?: System.currentTimeMillis(),
+                            submittedRequestId = result.requestId,
+                        )
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.SubmissionStarted,
+                        )
+                    }
+                } else if (guidedSubmission) {
+                    viewModel.setRideBookingAssistantStep(
+                        RideBookingAssistantStep.CONFIRMING_REQUEST,
+                        summaryReady = result.canRetryWithoutReview,
+                    )
+                    viewModel.reportRideBookingAssistantFeedback(
+                        RideBookingAssistantFeedback.SubmissionBlocked(
+                                result.message ?: "La solicitud no se guardó. Revisa los datos y vuelve a confirmar.",
+                            canRetryWithoutReview = result.canRetryWithoutReview,
+                        ),
+                    )
+                }
+            },
+        )
+        return true
+    }
+
+    val rideBookingAssistantActionHandler = rememberUpdatedState<(RideBookingAssistantAction) -> Unit>(
+        newValue = { action ->
+            when (action) {
+                is RideBookingAssistantAction.SetPassengerIsOther -> {
+                    requestingForSomeoneElse = action.isOther
+                    if (!action.isOther) {
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.GuestDetailsReady,
+                        )
+                    }
+                }
+                is RideBookingAssistantAction.SearchPlace -> when (action.target) {
+                    RideBookingLocationTarget.PICKUP -> {
+                        pickupAddress = action.query
+                        pickupPlaceId = null
+                        pickupPin = null
+                        pickupSource = "SEARCH"
+                        gpsPickupCaptureMessage = null
+                        pickupSuggestions = emptyList()
+                    }
+                    RideBookingLocationTarget.DESTINATION -> {
+                        destAddress = action.query
+                        destinationPlaceId = null
+                        destLatitude = 0.0
+                        destLongitude = 0.0
+                        destinationSuggestions = emptyList()
+                    }
+                }
+                is RideBookingAssistantAction.UseSavedPlace -> {
+                    val place = savedPlaces.firstOrNull { it.slot.equals(action.slot, ignoreCase = true) }
+                    if (place == null) {
+                        RideObservability.event("place_candidate_rejected", outcome = "REJECTED", detail = "no_candidate")
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.SavedPlaceUnavailable(action.target, action.slot),
+                        )
+                    } else {
+                        RideObservability.event("place_candidate_selected", detail = "saved_place")
+                        when (action.target) {
+                            RideBookingLocationTarget.PICKUP -> {
+                                pickupAddress = place.address
+                                pickupPlaceId = place.providerId
+                                pickupPin = rideGeoPointOrNull(
+                                    place.latitude,
+                                    place.longitude,
+                                    null,
+                                    System.currentTimeMillis(),
+                                )
+                                pickupSource = "SAVED_${action.slot.uppercase()}"
+                                gpsPickupCaptureMessage = null
+                                pickupSuggestions = emptyList()
+                            }
+                            RideBookingLocationTarget.DESTINATION -> {
+                                destAddress = place.address
+                                destLatitude = place.latitude
+                                destLongitude = place.longitude
+                                destinationPlaceId = place.providerId
+                                destinationSuggestions = emptyList()
+                            }
+                        }
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.PlaceSelected(action.target, place.address),
+                        )
+                    }
+                }
+                RideBookingAssistantAction.UseCurrentGpsPickup -> {
+                    requestGpsPickupCapture("agent")
+                }
+                is RideBookingAssistantAction.SelectPlaceCandidate -> {
+                    val suggestions = when (action.target) {
+                        RideBookingLocationTarget.PICKUP -> pickupSuggestions
+                        RideBookingLocationTarget.DESTINATION -> destinationSuggestions
+                    }
+                    val selected = action.ordinal?.let(suggestions::getOrNull) ?: run {
+                        val query = com.elysium369.meet.ride.domain.RideBookingAssistantParser.normalize(action.spokenQuery)
+                        suggestions.firstOrNull { suggestion ->
+                            val label = com.elysium369.meet.ride.domain.RideBookingAssistantParser.normalize(suggestion.displayLabel)
+                            val primary = com.elysium369.meet.ride.domain.RideBookingAssistantParser.normalize(suggestion.primaryLabel)
+                            query.isNotBlank() && (query.contains(primary) || primary.contains(query) || query.contains(label))
+                        }
+                    }
+                    if (selected == null) {
+                        RideObservability.event("place_candidate_rejected", outcome = "REJECTED", detail = "no_candidate")
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.PlaceSelectionUnavailable(
+                                action.target,
+                                "No pude identificar esa opción. Di primera, segunda o tercera, o toca el resultado correcto en pantalla.",
+                            ),
+                        )
+                    } else {
+                        RideObservability.event(
+                            "place_candidate_selected",
+                            outcome = "SUCCEEDED",
+                            count = action.ordinal?.plus(1),
+                            detail = "candidate_selected",
+                        )
+                        when (action.target) {
+                            RideBookingLocationTarget.PICKUP -> {
+                                pickupAddress = selected.displayLabel
+                                pickupPlaceId = selected.providerId
+                                pickupPin = rideGeoPointOrNull(
+                                    selected.latitude,
+                                    selected.longitude,
+                                    null,
+                                    System.currentTimeMillis(),
+                                )
+                                pickupSource = "SEARCH"
+                                gpsPickupCaptureMessage = null
+                                pickupSuggestions = emptyList()
+                            }
+                            RideBookingLocationTarget.DESTINATION -> {
+                                destAddress = selected.displayLabel
+                                destLatitude = selected.latitude
+                                destLongitude = selected.longitude
+                                destinationPlaceId = selected.providerId
+                                destinationSuggestions = emptyList()
+                            }
+                        }
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.PlaceSelected(action.target, selected.displayLabel),
+                        )
+                    }
+                }
+                is RideBookingAssistantAction.SetFareMode -> {
+                    fareMode = action.fareMode
+                    if (action.fareMode == RideFareMode.METERED_TIME_DISTANCE) isUsd = false
+                }
+                RideBookingAssistantAction.ConfirmCurrentFare -> {
+                    if (effectiveOfferPriceMinor == null) {
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.FareAmountUnavailable(
+                                "Pon tu precio parte de ${RideFarePresentation.formatMinor(RideFareBidPolicy.minimumMinor(offerCurrency), offerCurrency)}. Indica ese mínimo o un monto mayor.",
+                            ),
+                        )
+                    } else {
+                        val amount = RideFarePresentation.formatMinor(effectiveOfferPriceMinor, offerCurrency)
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.FareAmountReady(amount),
+                        )
+                    }
+                }
+                is RideBookingAssistantAction.SetPaymentMethod -> {
+                    paymentMethod = runCatching { RidePaymentMethod.valueOf(action.paymentMethod) }
+                        .getOrDefault(RidePaymentMethod.UNKNOWN)
+                }
+                is RideBookingAssistantAction.SetPreferences -> passengerPreferences = action.preferences
+                RideBookingAssistantAction.BuildRequestSummary -> prepareRideAssistantSummary()
+                RideBookingAssistantAction.SubmitRequest -> {
+                    val state = viewModel.rideBookingAssistantState.value
+                    if (state.step != RideBookingAssistantStep.CONFIRMING_REQUEST || !state.summaryReady) {
+                        viewModel.reportRideBookingAssistantFeedback(
+                            RideBookingAssistantFeedback.SubmissionBlocked("Completa la confirmación paso a paso antes de enviar."),
+                        )
+                    } else {
+                        submitRideRequest(guidedSubmission = true)
+                    }
+                }
+            }
+        },
+    )
+
+    LaunchedEffect(viewModel) {
+        viewModel.rideBookingAssistantActions.collect { action ->
+            rideBookingAssistantActionHandler.value(action)
+        }
+    }
+
+    LaunchedEffect(
+        bookingAssistantState.step,
+        requestingForSomeoneElse,
+        guestName,
+        guestPhoneE164,
+    ) {
+        if (
+            bookingAssistantState.step == RideBookingAssistantStep.WAITING_FOR_GUEST_DETAILS &&
+            requestingForSomeoneElse && guestName.isNotBlank() &&
+            guestPhoneE164.matches(Regex("^\\+[1-9][0-9]{7,14}$"))
+        ) {
+            viewModel.reportRideBookingAssistantFeedback(RideBookingAssistantFeedback.GuestDetailsReady)
+        }
+    }
+
+    LaunchedEffect(
+        bookingAssistantState.step,
+        previewRoadRoute?.distanceMeters,
+        previewRoadRoute?.durationSeconds,
+        routeSearchLoading,
+        routeSearchFailed,
+        currentGps?.latitude,
+        currentGps?.longitude,
+        passengerVer?.status,
+        passengerVer?.phone,
+        pickupPlaceId,
+        pickupPin?.latitude,
+        pickupPin?.longitude,
+        destAddress,
+        destinationPlaceId,
+        destLatitude,
+        destLongitude,
+        pickupAddress,
+        requestingForSomeoneElse,
+        guestName,
+        guestPhoneE164,
+        passengerPreferences,
+        paymentMethod,
+        fareMode,
+        offerPriceMinor,
+        offerPriceInput,
+        isUsd,
+        stops,
+    ) {
+        if (bookingAssistantState.step == RideBookingAssistantStep.CONFIRMING_REQUEST && !bookingAssistantState.summaryReady) {
+            viewModel.sendRideBookingAssistantAction(RideBookingAssistantAction.BuildRequestSummary)
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -1568,6 +2455,90 @@ fun PassengerDashboard(
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                         contentPadding = PaddingValues(bottom = 80.dp)
                     ) {
+        if (bookingAssistantState.locksRequestForm) {
+            item(key = "ride-booking-assistant-progress") {
+                val stepLabel = when (bookingAssistantState.step) {
+                    RideBookingAssistantStep.ASKING_START_CONFIRMATION -> "Confirmar inicio"
+                    RideBookingAssistantStep.ASKING_TRAVELER -> "¿Quién viaja?"
+                    RideBookingAssistantStep.WAITING_FOR_GUEST_DETAILS -> "Datos de quien viaja"
+                    RideBookingAssistantStep.ASKING_PICKUP,
+                    RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION -> "Punto de recogida"
+                    RideBookingAssistantStep.ASKING_DESTINATION,
+                    RideBookingAssistantStep.WAITING_FOR_DESTINATION_SELECTION -> "Destino"
+                    RideBookingAssistantStep.ASKING_FARE_MODE,
+                    RideBookingAssistantStep.WAITING_FOR_FARE_AMOUNT -> "Tipo de tarifa"
+                    RideBookingAssistantStep.ASKING_PAYMENT -> "Forma de pago"
+                    RideBookingAssistantStep.ASKING_VEHICLE_TYPE,
+                    RideBookingAssistantStep.CONFIRMING_MOTORCYCLE_CAPACITY,
+                    RideBookingAssistantStep.ASKING_CHILD_COUNT,
+                    RideBookingAssistantStep.ASKING_PET_TYPE,
+                    RideBookingAssistantStep.ASKING_FIVE_PASSENGERS,
+                    RideBookingAssistantStep.ASKING_COMPATIBLE_CAR_CONFIRMATION -> "Pasajeros y preferencias"
+                    RideBookingAssistantStep.CONFIRMING_REQUEST -> "Revisar y confirmar"
+                    RideBookingAssistantStep.WAITING_FOR_SERVER -> "Confirmación del servidor"
+                    else -> "Guía de viaje"
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MeetColors.cyberCyan.copy(alpha = 0.10f)),
+                    border = BorderStroke(1.dp, MeetColors.cyberCyan),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "AGENTE 3D · SOLICITUD GUIADA",
+                                color = MeetColors.cyberCyan,
+                                fontWeight = FontWeight.Black,
+                                fontSize = 11.sp,
+                            )
+                            TextButton(
+                                onClick = {
+                                    viewModel.setRideBookingAssistantStep(RideBookingAssistantStep.IDLE)
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    "✕ Salir a modo manual",
+                                    color = MeetColors.warning,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        Text(
+                            stepLabel,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                        )
+                        Text(
+                            when (bookingAssistantState.step) {
+                                RideBookingAssistantStep.WAITING_FOR_PICKUP_SELECTION,
+                                RideBookingAssistantStep.WAITING_FOR_DESTINATION_SELECTION ->
+                                    "Elige el resultado correcto del mapa o díselo al agente por número. La solicitud no avanza con una dirección sin resolver."
+                                RideBookingAssistantStep.WAITING_FOR_GUEST_DETAILS ->
+                                    "Completa nombre y teléfono internacional de quien viajará para continuar."
+                                RideBookingAssistantStep.CONFIRMING_REQUEST ->
+                                    if (bookingAssistantState.summaryReady) "Revisa el resumen que te lee el agente antes de confirmar."
+                                    else "Falta validar un dato o calcular la ruta. El agente te indicará qué completar."
+                                RideBookingAssistantStep.WAITING_FOR_SERVER ->
+                                    "La solicitud está pendiente de confirmación autoritativa; espera el estado del servidor."
+                                else -> "Sigue la pregunta actual del agente. El botón de solicitud se habilita al completar el resumen."
+                            },
+                            color = MeetColors.textSecondary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
         // ── Identity Verification Gate ────────────────────────────────────
         val passengerAccessGranted = RideVerificationPolicy.grantsAccess(passengerVer?.status) ||
             RideVerificationPolicy.grantsAccess(viewModel.driverVerification.value?.status)
@@ -1698,7 +2669,10 @@ fun PassengerDashboard(
                                 onClick = {
                                     fareMode = RideFareMode.OPEN_BID
                                     expiredRepriceMinor?.let { recommended ->
-                                        offerPrice = if (latestExpiredRide.currency == "CRC") recommended.toDouble() else recommended / 100.0
+                                        offerPriceMinor = RideFareBidPolicy.normalizeMinor(
+                                            recommended,
+                                            latestExpiredRide.currency,
+                                        )
                                     }
                                     isUsd = latestExpiredRide.currency == "USD"
                                     destAddress = latestExpiredRide.destAddress
@@ -1781,7 +2755,7 @@ fun PassengerDashboard(
                             Text("Hasta: ${activeRideForPassenger.destAddress}", color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                "Estado: ${activeRideForPassenger.truthfulPassengerStatus()} | Oferta: ${activeRideForPassenger.priceOffer.toInt()} ${activeRideForPassenger.currency}",
+                                "Estado: ${activeRideForPassenger.truthfulPassengerStatus()} | Oferta: ${RideFarePresentation.formatStoredFare(activeRideForPassenger.priceOfferMinor, activeRideForPassenger.priceOffer, activeRideForPassenger.currency)}",
                                 color = MeetColors.textSecondary,
                                 fontSize = 12.sp,
                             )
@@ -1856,15 +2830,24 @@ fun PassengerDashboard(
                             items(savedPlaces, key = RideSavedPlace::slot) { place ->
                                 AssistChip(
                                     onClick = {
+                                        RideObservability.event("place_candidate_selected", detail = "saved_place")
                                         pickupAddress = place.address
                                         pickupPlaceId = place.providerId
                                         pickupPin = rideGeoPointOrNull(
                                             place.latitude,
                                             place.longitude,
-                                            5f,
+                                            null,
                                             System.currentTimeMillis(),
                                         )
+                                        pickupSource = "SAVED_${place.slot}"
+                                        gpsPickupCaptureMessage = null
                                         pickupSuggestions = emptyList()
+                                        viewModel.reportRideBookingAssistantFeedback(
+                                            RideBookingAssistantFeedback.PlaceSelected(
+                                                RideBookingLocationTarget.PICKUP,
+                                                place.address,
+                                            ),
+                                        )
                                     },
                                     label = { Text("${place.label} · ${place.address}", maxLines = 1) },
                                     leadingIcon = {
@@ -1885,18 +2868,30 @@ fun PassengerDashboard(
                         onValueChange = {
                             pickupAddress = it
                             pickupPlaceId = null
-                            if (it.isBlank()) {
-                                pickupPin = null
-                            }
+                            pickupPin = null
+                            pickupSource = if (it.isBlank()) "" else "SEARCH"
+                            gpsPickupCaptureMessage = null
                         },
-                        label = { Text("Escribe la dirección de salida / recogida") },
-                        placeholder = { Text(currentGps?.addressName ?: "Escribe lugar o dirección de salida") },
+                        label = {
+                            Text(
+                                if (pickupSource == "GPS") "Ubicación actual"
+                                else "Escribe la dirección de salida / recogida",
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                if (pickupSource == "GPS") ""
+                                else currentGps?.addressName ?: "Escribe lugar o dirección de salida",
+                            )
+                        },
                         trailingIcon = {
                             if (pickupAddress.isNotBlank()) {
                                 IconButton(onClick = {
                                     pickupAddress = ""
                                     pickupPlaceId = null
                                     pickupPin = null
+                                    pickupSource = ""
+                                    gpsPickupCaptureMessage = null
                                     pickupSuggestions = emptyList()
                                 }) {
                                     Icon(
@@ -1926,15 +2921,24 @@ fun PassengerDashboard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
+                                    RideObservability.event("place_candidate_selected", detail = "candidate_selected")
                                     pickupAddress = suggestion.displayLabel
                                     pickupPlaceId = suggestion.providerId
                                     pickupPin = rideGeoPointOrNull(
                                         latitude = suggestion.latitude,
                                         longitude = suggestion.longitude,
-                                        accuracyMeters = 5f,
+                                        accuracyMeters = null,
                                         capturedAtEpochMs = System.currentTimeMillis(),
                                     )
+                                    pickupSource = "SEARCH"
+                                    gpsPickupCaptureMessage = null
                                     pickupSuggestions = emptyList()
+                                    viewModel.reportRideBookingAssistantFeedback(
+                                        RideBookingAssistantFeedback.PlaceSelected(
+                                            RideBookingLocationTarget.PICKUP,
+                                            suggestion.displayLabel,
+                                        ),
+                                    )
                                 },
                             color = MeetColors.cardBackground,
                             shape = RoundedCornerShape(10.dp),
@@ -2006,9 +3010,15 @@ fun PassengerDashboard(
                             fontSize = 10.sp,
                         )
                     }
-                    if (pickupPlaceId != null || pickupPin != null) {
+                    if (pickupPlaceId != null || pickupPin != null || pickupSource == "GPS") {
+                        val pickupSourceLabel = when {
+                            pickupSource == "GPS" -> "GPS actual"
+                            pickupSource.startsWith("SAVED_") -> if (pickupSource == "SAVED_HOME") "Casa guardada" else "Trabajo guardado"
+                            pickupPlaceId != null -> "Búsqueda de dirección"
+                            else -> "Ajustado en mapa"
+                        }
                         Text(
-                            "✓ Punto de salida fijado · ${if (pickupPlaceId != null) "Búsqueda de dirección" else "Ajustado en mapa"}",
+                            "✓ Punto de salida fijado · $pickupSourceLabel",
                             color = MeetColors.neonGreen,
                             fontSize = 9.sp,
                         )
@@ -2077,14 +3087,27 @@ fun PassengerDashboard(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Button(
-                        onClick = { viewModel.detectCurrentLocation(context) },
+                        onClick = { requestGpsPickupCapture("button") },
+                        enabled = gpsPickupCaptureRequestId == 0L,
                         colors = ButtonDefaults.buttonColors(containerColor = MeetColors.electricBlue),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(imageVector = Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Actualizar Localización Satelital", fontSize = 12.sp)
+                        Text(
+                            if (gpsPickupCaptureRequestId != 0L) "Obteniendo ubicación GPS…"
+                            else "Actualizar Localización Satelital",
+                            fontSize = 12.sp,
+                        )
+                    }
+                    gpsPickupCaptureMessage?.let { message ->
+                        Text(
+                            message,
+                            color = if (gpsPickupCaptureRequestId != 0L) MeetColors.cyberCyan else MeetColors.textSecondary,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
                     }
                     OutlinedButton(
                         onClick = {
@@ -2099,6 +3122,8 @@ fun PassengerDashboard(
                             } ?: defaultPoint
                             pendingMapPin = initial
                             pinTarget = RidePinTarget.PICKUP
+                            pickupSource = "MAP"
+                            gpsPickupCaptureMessage = null
                         },
                         enabled = true,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -2188,6 +3213,12 @@ fun PassengerDashboard(
                                         destLongitude = place.longitude
                                         destinationPlaceId = place.providerId
                                         destinationSuggestions = emptyList()
+                                        viewModel.reportRideBookingAssistantFeedback(
+                                            RideBookingAssistantFeedback.PlaceSelected(
+                                                RideBookingLocationTarget.DESTINATION,
+                                                place.address,
+                                            ),
+                                        )
                                     },
                                     label = { Text("${place.label} · ${place.address}", maxLines = 1) },
                                     leadingIcon = {
@@ -2236,6 +3267,12 @@ fun PassengerDashboard(
                                     destLongitude = suggestion.longitude
                                     destinationPlaceId = suggestion.providerId
                                     destinationSuggestions = emptyList()
+                                    viewModel.reportRideBookingAssistantFeedback(
+                                        RideBookingAssistantFeedback.PlaceSelected(
+                                            RideBookingLocationTarget.DESTINATION,
+                                            suggestion.displayLabel,
+                                        ),
+                                    )
                                 },
                             color = MeetColors.cardBackground,
                             shape = RoundedCornerShape(10.dp),
@@ -2615,7 +3652,15 @@ fun PassengerDashboard(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MeetColors.cardBackground)
-                                    .clickable { isUsd = !isUsd }
+                                    .clickable {
+                                        val targetUsd = !isUsd
+                                        offerPriceMinor = RideFareBidPolicy.convertCrcUsdMinor(
+                                            amountMinor = offerPriceMinor,
+                                            fromCurrency = if (isUsd) "USD" else "CRC",
+                                            toCurrency = if (targetUsd) "USD" else "CRC",
+                                        )
+                                        isUsd = targetUsd
+                                    }
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text(
@@ -2642,10 +3687,11 @@ fun PassengerDashboard(
                                 meteredQuote?.let {
                                     "${CoreMoney.ofCrc(it.estimatedTotalMinor).formatted()} estimados"
                                 } ?: "Calculando estimado…"
-                            } else if (isUsd) {
-                                "$${String.format(currentLocale, "%.2f", offerPrice / 500.0)} USD"
                             } else {
-                                "${CoreMoney.ofCrc(offerPrice.toLong()).formatted()} CRC"
+                                RideFarePresentation.formatMinor(
+                                    effectiveOfferPriceMinor ?: offerPriceMinor,
+                                    offerCurrency,
+                                )
                             },
                             fontSize = if (compact) 24.sp else 32.sp,
                             fontWeight = FontWeight.Black,
@@ -2656,37 +3702,84 @@ fun PassengerDashboard(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                    if (fareMode == RideFareMode.OPEN_BID) Slider(
-                        value = offerPrice.toFloat(),
-                        onValueChange = {
-                            val minor = it.toLong()
-                            val activeCurrency = if (isUsd) "USD" else "CRC"
-                            offerPrice = RideFareBidPolicy.normalizeMinor(minor, activeCurrency).toDouble()
-                        },
-                        valueRange = if (isUsd) 100f..6000f else 900f..30000f,
-                        steps = 96,
-                        colors = SliderDefaults.colors(
-                            thumbColor = MeetColors.neonGreen,
-                            activeTrackColor = MeetColors.neonGreen,
-                            inactiveTrackColor = MeetColors.borderSubtle
-                        )
-                    )
+                    if (fareMode == RideFareMode.OPEN_BID) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    offerPriceMinor = RideFareBidPolicy.adjustMinor(offerPriceMinor, offerCurrency, -1)
+                                },
+                                enabled = offerPriceMinor > RideFareBidPolicy.minimumMinor(offerCurrency),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                            ) { Text("−${if (isUsd) "$1" else "₡300"}") }
+                            OutlinedTextField(
+                                value = offerPriceInput,
+                                onValueChange = { raw ->
+                                    val cleaned = buildString {
+                                        var decimalSeen = false
+                                        raw.forEach { char ->
+                                            when {
+                                                char.isDigit() -> append(char)
+                                                isUsd && (char == '.' || char == ',') && !decimalSeen -> {
+                                                    append('.')
+                                                    decimalSeen = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    offerPriceInput = cleaned
+                                    RideFarePresentation.parseAmountInputToMinor(cleaned, offerCurrency)
+                                        ?.takeIf { it >= RideFareBidPolicy.minimumMinor(offerCurrency) }
+                                        ?.let { offerPriceMinor = it }
+                                },
+                                label = { Text(if (isUsd) "Oferta en USD" else "Oferta en colones") },
+                                prefix = { Text(if (isUsd) "$" else "₡") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = if (isUsd) KeyboardType.Decimal else KeyboardType.Number,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    offerPriceMinor = RideFareBidPolicy.adjustMinor(offerPriceMinor, offerCurrency, 1)
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                            ) { Text("+${if (isUsd) "$1" else "₡300"}") }
+                        }
+                    }
                     Text(
                         if (fareMode == RideFareMode.METERED_TIME_DISTANCE) {
                             meteredQuote?.let {
                                 "${String.format(currentLocale, "%.1f", it.estimatedDistanceMeters / 1_000.0)} km × ${CoreMoney.ofCrc(300L).formatted()} = ${CoreMoney.ofCrc(it.distanceFareMinor).formatted()}  ·  " +
                                     "${String.format(currentLocale, "%.1f", it.estimatedDurationSeconds / 60.0)} min × ${CoreMoney.ofCrc(60L).formatted()} = ${CoreMoney.ofCrc(it.timeFareMinor).formatted()}\n" +
-                                    "El total mostrado es estimado; el definitivo usa distancia y tiempo reales registrados. Puedes añadir paradas durante el viaje."
+                                    "Cálculo desde ₡0; si queda bajo ₡900 se aplica ₡900. El total mostrado es estimado; el definitivo usa tiempo y distancia reales. Puedes añadir paradas durante el viaje."
                             } ?: "Selecciona una ruta real para obtener el desglose."
-                        } else if (isUsd) {
-                            "Equivalencia referencial; la base se ajusta en saltos de ₡300"
                         } else {
-                            "Ajuste exacto en saltos de ₡300"
+                            if (effectiveOfferPriceMinor == null) {
+                                "El mínimo es ${RideFarePresentation.formatMinor(RideFareBidPolicy.minimumMinor(offerCurrency), offerCurrency)}. Ingresa ese monto o uno mayor."
+                            } else {
+                                "Pon tu precio tiene un mínimo de ${RideFarePresentation.formatMinor(RideFareBidPolicy.minimumMinor(offerCurrency), offerCurrency)}, sin tope comercial fijo. Los botones ajustan en pasos de ${if (isUsd) "$1" else "₡300"}; el chofer puede aceptar o contraofertar."
+                            }
                         },
                         color = MeetColors.textMuted,
                         fontSize = 10.sp,
                         modifier = Modifier.fillMaxWidth(),
                         textAlign = TextAlign.Center,
+                    )
+
+                    Text(
+                        text = if (fareMode == RideFareMode.METERED_TIME_DISTANCE) {
+                            "Este total es estimado con la ruta disponible. La liquidación usa el tiempo y la distancia validados al completar el viaje; la comisión de Elysium se descuenta al chofer y no se añade a tu oferta."
+                        } else {
+                            "Tu monto es la oferta total para el viaje. Puedes revisar y aceptar una contraoferta antes de confirmar. No se publica hasta que confirmes la solicitud."
+                        },
+                        color = MeetColors.textSecondary,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -2698,146 +3791,12 @@ fun PassengerDashboard(
 
                     Button(
                         onClick = {
-                            val verifiedPassenger = passengerVer
-                            if (
-                                verifiedPassenger == null ||
-                                !RideVerificationPolicy.grantsAccess(verifiedPassenger.status)
-                            ) {
-                                Toast.makeText(
-                                    context,
-                                    "Completa la verificación de identidad antes de solicitar",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@Button
-                            }
-                            if (verifiedPassenger.phone.isBlank()) {
-                                Toast.makeText(
-                                    context,
-                                    "Falta un teléfono verificado",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@Button
-                            }
-                            if (paymentMethod !in setOf(
-                                    RidePaymentMethod.CASH,
-                                    RidePaymentMethod.SINPE_MOVIL,
-                                )
-                            ) {
-                                Toast.makeText(
-                                    context,
-                                    "Selecciona Efectivo o SINPE antes de solicitar",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@Button
-                            }
-                            val gps = currentGps
-                            if (gps == null) {
-                                Toast.makeText(context, "Espere a obtener coordenadas GPS válidas", Toast.LENGTH_LONG).show()
-                                return@Button
-                            }
-                            if (destAddress.isBlank()) {
-                                Toast.makeText(context, "Por favor ingrese la dirección de destino", Toast.LENGTH_SHORT).show()
-                                return@Button
-                            }
-                            if (
-                                requestingForSomeoneElse &&
-                                (guestName.trim().isEmpty() ||
-                                    !guestPhoneE164.trim().matches(Regex("^\\+[1-9][0-9]{7,14}$")))
-                            ) {
-                                Toast.makeText(
-                                    context,
-                                    "Indica el nombre y teléfono internacional de quien viajará",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@Button
-                            }
-                            if (!RideTripPlanPolicy.canDispatch(
-                                    destinationResolved = destinationPlaceId != null &&
-                                        destLatitude.isFinite() && destLongitude.isFinite() &&
-                                        destLatitude in -90.0..90.0 &&
-                                        destLongitude in -180.0..180.0 &&
-                                        !(destLatitude == 0.0 && destLongitude == 0.0),
-                                    stops = stops,
-                                )
-                            ) {
-                                Toast.makeText(
-                                    context,
-                                    "Selecciona cada destino y parada desde resultados reales del mapa",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@Button
-                            }
-
-                            // Sanitizar dirección: si el geocoder falló, rawAddressName llega
-                            // como "Ubicación GPS (lat, lng)" — eso filtra coords exactas al
-                            // backend. Si detectamos ese patrón, usamos genérico.
-                            // (RISK-3 GPS leak: lat/lon no debe ir en strings user-facing).
-                            val selectedPickup = pickupPin
-                            val safePickupAddress = when {
-                                pickupAddress.isNotBlank() -> pickupAddress.trim()
-                                selectedPickup != null -> "Punto de recogida fijado por el pasajero"
-                                else -> sanitizeGpsAddress(gps.addressName)
-                            }
-
-                            val distance = previewRoadRoute
-                                ?.distanceMeters
-                                ?.div(1_000.0)
-                                ?: 0.0
-                            val durationMinutes = previewRoadRoute
-                                ?.durationSeconds
-                                ?.div(60.0)
-                                ?.let { kotlin.math.ceil(it) }
-                                ?.toInt()
-                                ?: 0
-                            if (
-                                fareMode == RideFareMode.METERED_TIME_DISTANCE &&
-                                previewRoadRoute == null
-                            ) {
-                                Toast.makeText(
-                                    context,
-                                    "Espera el cálculo de la ruta para usar tiempo y distancia",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@Button
-                            }
-
-                            viewModel.createRideRequest(
-                                passengerId = verifiedPassenger.passengerId,
-                                passengerName = verifiedPassenger.fullName,
-                                passengerPhone = verifiedPassenger.phone,
-                                countryCode = gps.countryCode,
-                                pickupLat = selectedPickup?.latitude ?: gps.latitude,
-                                pickupLng = selectedPickup?.longitude ?: gps.longitude,
-                                pickupAddr = safePickupAddress,
-                                pickupAcc = selectedPickup?.accuracyMeters ?: gps.accuracy,
-                                destLat = destLatitude,
-                                destLng = destLongitude,
-                                destAddr = destAddress,
-                                priceOffer = if (fareMode == RideFareMode.METERED_TIME_DISTANCE) {
-                                    meteredQuote?.estimatedTotalMinor?.toDouble() ?: 0.0
-                                } else if (isUsd) offerPrice / 500.0 else offerPrice,
-                                currency = if (fareMode == RideFareMode.METERED_TIME_DISTANCE) {
-                                    "CRC"
-                                } else if (isUsd) "USD" else "CRC",
-                                estDistance = distance,
-                                estDuration = durationMinutes,
-                                estimatedDistanceMeters = previewRoadRoute
-                                    ?.distanceMeters?.toLong() ?: 0L,
-                                estimatedDurationSeconds = previewRoadRoute
-                                    ?.durationSeconds?.toLong() ?: 0L,
-                                stopsJson = Json.encodeToString(stops),
-                                paymentMethod = paymentMethod.name,
-                                fareMode = fareMode,
-                                guestName = guestName.takeIf { requestingForSomeoneElse },
-                                guestPhoneE164 = guestPhoneE164.takeIf { requestingForSomeoneElse },
-                                passengerPreferences = passengerPreferences,
-                            )
-                            draftPreferences.edit {
-                                putBoolean("passenger_is_waiting_for_drivers", true)
-                                putLong("passenger_request_submitted_at", System.currentTimeMillis())
-                            }
-                            passengerModeTab = 1
+                            val guidedConfirmation = bookingAssistantState.step == RideBookingAssistantStep.CONFIRMING_REQUEST
+                            submitRideRequest(guidedSubmission = guidedConfirmation)
                         },
+                        enabled = !bookingAssistantState.locksRequestForm ||
+                            (bookingAssistantState.step == RideBookingAssistantStep.CONFIRMING_REQUEST &&
+                                bookingAssistantState.summaryReady),
                         colors = ButtonDefaults.buttonColors(containerColor = MeetColors.neonGreen),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -3074,18 +4033,32 @@ fun PassengerDashboard(
             },
             onConfirm = { point ->
                 if (target == RidePinTarget.PICKUP) {
+                    RideObservability.event("place_candidate_selected", detail = "map_pin")
                     pickupPin = point
+                    pickupSource = "MAP"
                     if (pickupAddress.isBlank()) {
                         pickupAddress = "Punto fijado en el mapa"
                     }
                     pickupPlaceId = "elysium-map-pickup-pin"
                     pickupSuggestions = emptyList()
+                    viewModel.reportRideBookingAssistantFeedback(
+                        RideBookingAssistantFeedback.PlaceSelected(
+                            RideBookingLocationTarget.PICKUP,
+                            "Punto fijado en el mapa",
+                        ),
+                    )
                 } else {
                     destLatitude = point.latitude
                     destLongitude = point.longitude
                     destAddress = "Punto seleccionado en el mapa"
                     destinationPlaceId = "elysium-map-pin"
                     destinationSuggestions = emptyList()
+                    viewModel.reportRideBookingAssistantFeedback(
+                        RideBookingAssistantFeedback.PlaceSelected(
+                            RideBookingLocationTarget.DESTINATION,
+                            "Punto seleccionado en el mapa",
+                        ),
+                    )
                 }
                 pendingMapPin = null
                 pinTarget = null
@@ -3458,7 +4431,11 @@ fun DriverDashboard(
     onOpenMessages: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val driverMode by viewModel.rideDriverMode.collectAsState()
+    val driverRequestListState = rememberLazyListState()
+    val driverRequestExposureTracker = remember(viewModel) { RideExposureTracker() }
     val openRides by viewModel.openRideRequests.collectAsState()
+    val projectionConnectionState by viewModel.rideProjectionConnectionState.collectAsState()
     val currentGps by viewModel.currentGpsLocation.collectAsState()
     val allRides by viewModel.rideRequests.collectAsState()
     val selectedVehicle by viewModel.selectedVehicle.collectAsState()
@@ -3646,7 +4623,7 @@ fun DriverDashboard(
                     it.assignedDriverId in driverIdCandidates
             }
             if (active.size > 1) {
-                android.util.Log.e("ElysiumRides", "CONSISTENCY_VIOLATION: ${active.size} active rides for driver $driverIdCandidates — using most recent")
+                RideObservability.event("driver_active_ride_conflict", outcome = "FAILED", count = active.size, detail = "role_mismatch")
             }
             active.maxByOrNull { it.createdAt }
         }
@@ -3692,7 +4669,7 @@ fun DriverDashboard(
         )
     }
     LaunchedEffect(driverFeed) {
-        if (BuildConfig.DEBUG) android.util.Log.i("ElysiumRideFeed", "DRIVER_FEED roomOpen=${openRides.size} eligible=${driverFeed.eligibleRides.size} own=${driverFeed.ownPassengerRequests.size} hidden=${driverFeed.hiddenRides.size} expired=${driverFeed.expiredCount}")
+        RideObservability.event("driver_feed_computed", count = driverFeed.eligibleRides.size, detail = "driver")
     }
     val rankedOpenRides = remember(driverFeed, destinationHomeEnabled, homeLatitude, homeLongitude) {
         val eligibleRides = driverFeed.eligibleRides
@@ -3707,6 +4684,20 @@ fun DriverDashboard(
                     requireNotNull(homeLongitude),
                 )
             }
+        }
+    }
+    val visibleOpenRequestIds by remember(driverRequestListState, rankedOpenRides) {
+        derivedStateOf {
+            val layout = driverRequestListState.layoutInfo
+            val requestIds = rankedOpenRides.asSequence().map { it.requestId }.toHashSet()
+            layout.visibleItemsInfo.mapNotNull { item ->
+                val requestId = item.key as? String ?: return@mapNotNull null
+                if (requestId !in requestIds || item.size <= 0) return@mapNotNull null
+                val visibleStart = maxOf(item.offset, layout.viewportStartOffset)
+                val visibleEnd = minOf(item.offset + item.size, layout.viewportEndOffset)
+                val visiblePixels = (visibleEnd - visibleStart).coerceAtLeast(0)
+                requestId.takeIf { visiblePixels * 100 >= item.size * RideExposureTracker.VISIBILITY_THRESHOLD_PERCENT }
+            }.toSet()
         }
     }
     LaunchedEffect(driverVer?.status, activeRideForDriver, rankedOpenRides.isEmpty()) {
@@ -3742,6 +4733,37 @@ fun DriverDashboard(
         else rankedOpenRides.firstOrNull { ride ->
             ride.requestId !in handledDispatchRideIds
         }
+    }
+    var driverOpenProjectionNotificationsInitialized by remember(driverHomeOwner) { mutableStateOf(false) }
+    var observedDriverOpenProjectionIds by remember(driverHomeOwner) { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(rankedOpenRides.map { it.requestId to it.serverVersion }, projectionConnectionState, driverVer?.status) {
+        if (projectionConnectionState != RideProjectionConnectionState.LIVE ||
+            !RideVerificationPolicy.grantsAccess(driverVer?.status)
+        ) return@LaunchedEffect
+        val authoritativeOpenRides = rankedOpenRides.filter {
+            it.serverVersion > 0L && it.serverState in setOf("OPEN", "SEARCHING", "OFFERED")
+        }
+        val currentIds = authoritativeOpenRides.map { it.requestId }.toSet()
+        if (!driverOpenProjectionNotificationsInitialized) {
+            observedDriverOpenProjectionIds = currentIds
+            driverOpenProjectionNotificationsInitialized = true
+            return@LaunchedEffect
+        }
+        authoritativeOpenRides.filter { it.requestId !in observedDriverOpenProjectionIds }.forEach { ride ->
+            RideObservability.event(
+                "incoming_ride_projection",
+                outcome = "SUCCEEDED",
+                requestId = ride.requestId,
+                detail = "incoming_ride",
+            )
+            rideNotifications.notifyAuthoritativeRideState(
+                tripId = ride.requestId,
+                audience = RideNotificationAudience.DRIVER,
+                serverState = ride.serverState.orEmpty(),
+                serverVersion = ride.serverVersion,
+            )
+        }
+        observedDriverOpenProjectionIds = currentIds
     }
     var hudNoticeType by remember { mutableStateOf(ToastType.INFO) }
     var hudNoticeMessage by remember { mutableStateOf<String?>(null) }
@@ -3833,6 +4855,7 @@ fun DriverDashboard(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(16.dp),
+                    state = driverRequestListState,
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     contentPadding = PaddingValues(bottom = 80.dp),
                 ) {
@@ -4181,7 +5204,60 @@ fun DriverDashboard(
                     }
                 }
             } else {
-                items(rankedOpenRides) { request ->
+                items(rankedOpenRides, key = { it.requestId }) { request ->
+                    val requestCardVisible = request.requestId in visibleOpenRequestIds
+                    LaunchedEffect(
+                        request.requestId,
+                        request.serverVersion,
+                        request.serverState,
+                        request.assignedDriverId,
+                        requestCardVisible,
+                        driverMode,
+                        driverPresenceHealthy,
+                        driverVer?.status,
+                        projectionConnectionState,
+                        driverModeTab,
+                        activeRideForDriver?.requestId,
+                    ) {
+                        val mayCountAsViewer = requestCardVisible &&
+                            driverModeTab == 0 &&
+                            driverMode &&
+                            driverPresenceHealthy &&
+                            activeRideForDriver == null &&
+                            projectionConnectionState == RideProjectionConnectionState.LIVE &&
+                            RideVerificationPolicy.grantsAccess(driverVer?.status) &&
+                            request.serverVersion > 0L &&
+                            request.serverState in setOf("OPEN", "SEARCHING", "OFFERED") &&
+                            request.assignedDriverId == null &&
+                            request.passengerId !in driverIdCandidates
+                        if (!mayCountAsViewer) return@LaunchedEffect
+
+                        val requestId = request.requestId
+                        driverRequestExposureTracker.onRequestVisible(requestId, System.currentTimeMillis())
+                        var leaseSent = false
+                        try {
+                            delay(RideExposureTracker.VISIBILITY_DURATION_MS)
+                            while (true) {
+                                val now = System.currentTimeMillis()
+                                if (driverRequestExposureTracker.onRequestVisible(requestId, now)) {
+                                    val sent = viewModel.heartbeatRideRequestViewer(requestId)
+                                    if (sent) {
+                                        driverRequestExposureTracker.markHeartbeatAttempted(requestId, now)
+                                        leaseSent = true
+                                        delay(RideExposureTracker.HEARTBEAT_INTERVAL_MS)
+                                    } else {
+                                        driverRequestExposureTracker.markHeartbeatAttempted(requestId, now)
+                                        delay(5_000L)
+                                    }
+                                } else {
+                                    delay(RideExposureTracker.HEARTBEAT_INTERVAL_MS)
+                                }
+                            }
+                        } finally {
+                            driverRequestExposureTracker.onRequestHidden(requestId)
+                            if (leaseSent) viewModel.stopRideRequestViewer(requestId)
+                        }
+                    }
                     val myOfferForRide = offers.firstOrNull {
                         it.requestId == request.requestId &&
                             (it.driverId in driverIdCandidates) &&
@@ -4193,6 +5269,7 @@ fun DriverDashboard(
                         isTrustedInvite = request.requestId in trustedInviteRideIds,
                         isOwnRequest = request.passengerId in driverIdCandidates,
                         pendingOfferPrice = myOfferForRide?.counterPrice,
+                        pendingOfferPriceMinor = myOfferForRide?.counterPriceMinor,
                         isPending = (rideClaimUiState as? ObdViewModel.RideClaimUiState.Pending)?.requestId == request.requestId,
                         onClick = { rideToBidOn = request },
                         onAccept = { viewModel.claimRideFirstCome(request.requestId) },
@@ -5326,7 +6403,7 @@ fun PassengerRideItem(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Oferta: ${ride.priceOffer.toInt()} ${ride.currency}",
+                    text = "Oferta: ${RideFarePresentation.formatStoredFare(ride.priceOfferMinor, ride.priceOffer, ride.currency)}",
                     fontWeight = FontWeight.Bold,
                     color = MeetColors.neonGreen,
                     fontSize = 14.sp
@@ -5397,6 +6474,7 @@ fun DriverRideItem(
     isTrustedInvite: Boolean,
     isOwnRequest: Boolean = false,
     pendingOfferPrice: Double? = null,
+    pendingOfferPriceMinor: Long? = null,
     isPending: Boolean = false,
     onClick: () -> Unit,
     onAccept: () -> Unit,
@@ -5413,13 +6491,25 @@ fun DriverRideItem(
     val elapsedMins = (elapsedMs / (1000 * 60)).toInt()
     val timeText = if (elapsedMins <= 0) "Hace un momento" else "Hace $elapsedMins min"
 
+    val isMeteredFare = ride.fareMode == RideFareMode.METERED_TIME_DISTANCE.name
+    val passengerFareMinor = RideFarePresentation.storedFareMinor(
+        ride.priceOfferMinor,
+        ride.priceOffer,
+        ride.currency,
+    )
+    val passengerFareText = passengerFareMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) }
+        ?: "Importe no disponible"
+    val effectiveFareMinor = pendingOfferPriceMinor?.takeIf { it > 0L }
+        ?: RideFarePresentation.minorFromMajor(pendingOfferPrice ?: 0.0, ride.currency)
+        ?: passengerFareMinor
+    val driverEarnings = effectiveFareMinor?.let { RideFarePresentation.estimateDriverEarnings(it, ride.currency) }
     val distanceText = remember(currentGps, ride) {
         if (currentGps != null) {
             val dist = calculateDistance(
                 currentGps.latitude, currentGps.longitude,
                 ride.pickupLatitude, ride.pickupLongitude
             )
-            String.format(java.util.Locale.US, "📍 A %.1f km", dist)
+            String.format(java.util.Locale.US, "📍 A %.1f km en línea recta", dist)
         } else {
             null
         }
@@ -5543,7 +6633,7 @@ fun DriverRideItem(
             Column(
                 modifier = Modifier.fillMaxWidth()
             ) {
-                if (pendingOfferPrice != null) {
+                if (pendingOfferPrice != null || pendingOfferPriceMinor != null) {
                     Surface(
                         color = MeetColors.cyberCyan.copy(alpha = 0.15f),
                         border = BorderStroke(1.dp, MeetColors.cyberCyan),
@@ -5558,7 +6648,7 @@ fun DriverRideItem(
                             Text("⚡", fontSize = 16.sp)
                             Column {
                                 Text(
-                                    "TU CONTRAOFERTA: ${pendingOfferPrice.toInt()} ${ride.currency}",
+                                    "TU CONTRAOFERTA: ${RideFarePresentation.formatStoredFare(pendingOfferPriceMinor ?: 0L, pendingOfferPrice ?: 0.0, ride.currency)}",
                                     color = MeetColors.cyberCyan,
                                     fontWeight = FontWeight.Black,
                                     fontSize = 12.sp,
@@ -5575,14 +6665,18 @@ fun DriverRideItem(
 
                 Column {
                     Text(
-                        if (pendingOfferPrice != null) "TARIFA ORIGINAL DEL PASAJERO" else "PON TU PRECIO · OFERTA",
+                        when {
+                            isMeteredFare -> "TIEMPO + DISTANCIA · ESTIMADO"
+                            pendingOfferPrice != null || pendingOfferPriceMinor != null -> "OFERTA ORIGINAL DEL PASAJERO"
+                            else -> "PON TU PRECIO · OFERTA DEL PASAJERO"
+                        },
                         color = MeetColors.textMuted,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${ride.priceOffer.toInt()} ${ride.currency}",
-                        color = if (pendingOfferPrice != null) MeetColors.textSecondary else MeetColors.neonGreen,
+                        text = passengerFareText,
+                        color = if (pendingOfferPrice != null || pendingOfferPriceMinor != null) MeetColors.textSecondary else MeetColors.neonGreen,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Black
                     )
@@ -5600,6 +6694,56 @@ fun DriverRideItem(
                         color = if (ride.allowsInTripStops) MeetColors.neonGreen else MeetColors.warning,
                         fontSize = 9.sp,
                     )
+                    if (ride.estimatedDistanceKm > 0.0 && ride.estimatedDurationMin > 0) {
+                        Text(
+                            "Recorrido estimado: ${String.format(Locale.US, "%.1f", ride.estimatedDistanceKm)} km · ${ride.estimatedDurationMin} min",
+                            color = MeetColors.textSecondary,
+                            fontSize = 10.sp,
+                        )
+                    }
+                    driverEarnings?.let { estimate ->
+                        Surface(
+                            color = MeetColors.neonGreen.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "Ingreso estimado tras comisión",
+                                        color = MeetColors.neonGreen,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                    )
+                                    Text(
+                                        RideFarePresentation.formatMinor(estimate.netAfterPlatformCommissionMinor, ride.currency),
+                                        color = MeetColors.neonGreen,
+                                        fontWeight = FontWeight.Black,
+                                        fontSize = 15.sp,
+                                    )
+                                }
+                                Text(
+                                    "Bruto ${RideFarePresentation.formatMinor(estimate.grossMinor, ride.currency)} · comisión estimada ${RideFarePresentation.formatMinor(estimate.platformCommissionMinor, ride.currency)} (5%). Antes de combustible y otros costos.",
+                                    color = MeetColors.textSecondary,
+                                    fontSize = 9.sp,
+                                    lineHeight = 12.sp,
+                                )
+                                Text(
+                                    if (isMeteredFare) "Estimación provisional; el servidor calcula el neto con la tarifa final al completar." else "Estimación previa; la comisión se liquida solo cuando el viaje se completa en el servidor.",
+                                    color = MeetColors.textMuted,
+                                    fontSize = 9.sp,
+                                    lineHeight = 12.sp,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -5635,7 +6779,7 @@ fun DriverRideItem(
                             )
                         } else {
                             Text(
-                                "ACEPTAR VIAJE (${ride.priceOffer.toInt()} ${ride.currency}) 🚕",
+                                if (isMeteredFare) "ACEPTAR SERVICIO · ${passengerFareText} estimados" else "ACEPTAR OFERTA · $passengerFareText",
                                 fontWeight = FontWeight.Black,
                                 fontSize = 14.sp
                             )
@@ -5646,7 +6790,7 @@ fun DriverRideItem(
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
-                            onClick = onOffer,
+                            onClick = if (isMeteredFare) onClick else onOffer,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, MeetColors.cyberCyan),
@@ -5654,7 +6798,11 @@ fun DriverRideItem(
                             contentPadding = PaddingValues(vertical = 10.dp)
                         ) {
                             Text(
-                                if (pendingOfferPrice != null) "MODIFICAR OFERTA (${pendingOfferPrice.toInt()})" else "CONTRAOFERTA ⚡",
+                                when {
+                                    isMeteredFare -> "VER DESGLOSE"
+                                    pendingOfferPrice != null || pendingOfferPriceMinor != null -> "MODIFICAR OFERTA"
+                                    else -> "CONTRAOFERTAR ⚡"
+                                },
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp
                             )
@@ -5688,7 +6836,22 @@ fun DriverBiddingDialog(
     val currentGps by viewModel.currentGpsLocation.collectAsState()
     val driverVer by viewModel.driverVerification.collectAsState()
 
-    var counterPrice by remember(ride.requestId) { mutableDoubleStateOf(ride.priceOffer) }
+    val isOpenBid = ride.fareMode != RideFareMode.METERED_TIME_DISTANCE.name
+    val passengerFareMinor = RideFarePresentation.storedFareMinor(
+        ride.priceOfferMinor,
+        ride.priceOffer,
+        ride.currency,
+    )
+    val passengerFareText = passengerFareMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) }
+        ?: "Importe no disponible"
+    var counterPrice by remember(ride.requestId) {
+        mutableDoubleStateOf(
+            RideFarePresentation.majorUnitsFromMinor(ride.priceOfferMinor, ride.currency)
+                ?: ride.priceOffer,
+        )
+    }
+    val counterPriceMinor = RideFarePresentation.minorFromMajor(counterPrice, ride.currency)
+    val driverEarnings = passengerFareMinor?.let { RideFarePresentation.estimateDriverEarnings(it, ride.currency) }
     var selectedEta by remember { mutableIntStateOf(10) }
     var driverMsg by remember { mutableStateOf("") }
 
@@ -5698,7 +6861,7 @@ fun DriverBiddingDialog(
                 currentGps!!.latitude, currentGps!!.longitude,
                 ride.pickupLatitude, ride.pickupLongitude
             )
-            String.format(java.util.Locale.US, "📍 A %.1f km de tu posición", dist)
+            String.format(java.util.Locale.US, "📍 A %.1f km en línea recta", dist)
         } else {
             "📍 Ubicación de recogida disponible"
         }
@@ -5730,7 +6893,12 @@ fun DriverBiddingDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text("PROPONER TARIFA", color = MeetColors.cyberCyan, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                        Text(
+                            if (isOpenBid) "PON TU PRECIO" else "DETALLE DE TARIFA",
+                            color = MeetColors.cyberCyan,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 16.sp,
+                        )
                         Text(distanceText, color = MeetColors.textSecondary, fontSize = 11.sp)
                     }
                     IconButton(onClick = onDismiss) {
@@ -5754,7 +6922,7 @@ fun DriverBiddingDialog(
                             Text("Hasta: ${ride.destAddress}", color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Text(
-                            "Tarifa sugerida por pasajero: ${ride.priceOffer.toInt()} ${ride.currency}",
+                            if (isOpenBid) "Oferta del pasajero: $passengerFareText" else "Tiempo + distancia · total estimado: $passengerFareText",
                             color = MeetColors.neonGreen,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
@@ -5762,8 +6930,9 @@ fun DriverBiddingDialog(
                     }
                 }
 
+                if (isOpenBid) {
                 // Counter price selector
-                Text("Tu Tarifa Ofertada:", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("Tu contraoferta:", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MeetColors.cardBackground),
                     border = BorderStroke(1.dp, MeetColors.borderSubtle),
@@ -5777,8 +6946,9 @@ fun DriverBiddingDialog(
                     ) {
                         IconButton(
                             onClick = {
-                                val step = if (ride.currency == "USD") 1.0 else 500.0
-                                if (counterPrice > step) counterPrice -= step
+                                val currentMinor = RideFarePresentation.minorFromMajor(counterPrice, ride.currency)
+                                val adjusted = currentMinor?.let { RideFareBidPolicy.adjustMinor(it, ride.currency, -1) }
+                                adjusted?.let { counterPrice = RideFarePresentation.majorUnitsFromMinor(it, ride.currency) ?: counterPrice }
                             },
                             modifier = Modifier.background(MeetColors.borderSubtle, CircleShape)
                         ) {
@@ -5786,7 +6956,7 @@ fun DriverBiddingDialog(
                         }
 
                         Text(
-                            text = "${counterPrice.toInt()} ${ride.currency}",
+                            text = counterPriceMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) } ?: "Importe no disponible",
                             color = MeetColors.neonGreen,
                             fontSize = 22.sp,
                             fontWeight = FontWeight.Black
@@ -5794,8 +6964,9 @@ fun DriverBiddingDialog(
 
                         IconButton(
                             onClick = {
-                                val step = if (ride.currency == "USD") 1.0 else 500.0
-                                counterPrice += step
+                                val currentMinor = RideFarePresentation.minorFromMajor(counterPrice, ride.currency)
+                                val adjusted = currentMinor?.let { RideFareBidPolicy.adjustMinor(it, ride.currency, 1) }
+                                adjusted?.let { counterPrice = RideFarePresentation.majorUnitsFromMinor(it, ride.currency) ?: counterPrice }
                             },
                             modifier = Modifier.background(MeetColors.borderSubtle, CircleShape)
                         ) {
@@ -5809,17 +6980,17 @@ fun DriverBiddingDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    val offsets = if (ride.currency == "USD") listOf(0.0, 1.0, 2.0, 4.0) else listOf(0.0, 500.0, 1000.0, 2000.0)
-                    offsets.forEach { offset ->
-                        val total = ride.priceOffer + offset
-                        val label = if (offset == 0.0) "Aceptar" else {
-                            if (ride.currency == "USD") "+$${offset.toInt()}" else "+${offset.toInt()}"
-                        }
+                    val baseMinor = passengerFareMinor ?: 0L
+                    val offsetsMinor = if (ride.currency == "USD") listOf(0L, 100L, 200L, 400L) else listOf(0L, 300L, 600L, 1_200L)
+                    offsetsMinor.forEach { offsetMinor ->
+                        val totalMinor = RideFareBidPolicy.normalizeMinor(baseMinor + offsetMinor, ride.currency)
+                        val totalMajor = RideFarePresentation.majorUnitsFromMinor(totalMinor, ride.currency) ?: counterPrice
+                        val label = if (offsetMinor == 0L) "Aceptar" else "+${RideFarePresentation.formatMinor(offsetMinor, ride.currency)}"
                         Button(
-                            onClick = { counterPrice = total },
+                            onClick = { counterPrice = totalMajor },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (counterPrice == total) MeetColors.cyberCyan else MeetColors.cardBackground,
-                                contentColor = if (counterPrice == total) Color.Black else Color.White
+                                containerColor = if (counterPriceMinor == totalMinor) MeetColors.cyberCyan else MeetColors.cardBackground,
+                                contentColor = if (counterPriceMinor == totalMinor) Color.Black else Color.White
                             ),
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(8.dp),
@@ -5866,9 +7037,38 @@ fun DriverBiddingDialog(
                         unfocusedBorderColor = MeetColors.borderSubtle
                     )
                 )
+                } else {
+                    driverEarnings?.let { estimate ->
+                        Surface(
+                            color = MeetColors.neonGreen.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Ingreso estimado tras comisión", color = MeetColors.neonGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    Text(RideFarePresentation.formatMinor(estimate.netAfterPlatformCommissionMinor, ride.currency), color = MeetColors.neonGreen, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                                }
+                                Text(
+                                    "Bruto ${RideFarePresentation.formatMinor(estimate.grossMinor, ride.currency)} · comisión estimada ${RideFarePresentation.formatMinor(estimate.platformCommissionMinor, ride.currency)} (5%). No incluye combustible ni otros costos.",
+                                    color = MeetColors.textSecondary,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                )
+                                Text(
+                                    "Es provisional: el servidor liquida el monto final con la distancia y el tiempo reales al completar.",
+                                    color = MeetColors.textMuted,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Submit button (Direct Accept if price equals passenger offer, or Counter-Offer if altered)
-                val isDirectAccept = counterPrice == ride.priceOffer
+                val isDirectAccept = !isOpenBid || counterPriceMinor == passengerFareMinor
                 Button(
                     onClick = {
                         if (isDirectAccept) {
@@ -5890,11 +7090,127 @@ fun DriverBiddingDialog(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(
-                        if (isDirectAccept) "ACEPTAR TARIFA (${ride.priceOffer.toInt()} ${ride.currency}) 🚕" else "🚀 ENVIAR CONTRAOFERTA (${counterPrice.toInt()} ${ride.currency})",
+                        when {
+                            !isOpenBid -> "ACEPTAR SERVICIO · $passengerFareText estimados"
+                            isDirectAccept -> "ACEPTAR OFERTA · $passengerFareText"
+                            else -> "ENVIAR CONTRAOFERTA · ${counterPriceMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) } ?: "Importe no disponible"}"
+                        },
                         fontWeight = FontWeight.Black,
                         fontSize = 13.sp
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RideLifecycleGuideCard(
+    ride: RideRequestEntity,
+    isDriver: Boolean,
+    timeline: RideLifecycleTimelineState,
+    viewerCount: RideRequestViewerCountState,
+) {
+    val state = ride.serverState?.takeIf(String::isNotBlank)
+    val authoritative = ride.serverVersion > 0L && state != null
+    val currentState = if (authoritative) RideLifecycleGuide.currentStateLabel(state) else {
+        "Esperando confirmación del servidor"
+    }
+    val nextAction = if (authoritative) {
+        RideLifecycleGuide.nextAction(state, isDriver)
+    } else {
+        "La app actualizará la guía cuando reciba el estado confirmado del servidor."
+    }
+    val isLiveSearch = authoritative &&
+        state?.uppercase() in setOf("SEARCHING", "OFFERED") &&
+        ride.assignedDriverId.isNullOrBlank()
+    val viewerFresh = viewerCount.sampledAtEpochMs?.let { sampledAt ->
+        val age = System.currentTimeMillis() - sampledAt
+        age in 0L..(viewerCount.leaseSeconds.coerceAtLeast(1) * 1_000L)
+    } == true
+
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF081722)),
+        border = BorderStroke(1.dp, MeetColors.cyberCyan.copy(alpha = 0.48f)),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("GUÍA DEL VIAJE", color = MeetColors.cyberCyan, fontWeight = FontWeight.Black, fontSize = 11.sp)
+            Text(currentState, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text(nextAction, color = MeetColors.textSecondary, fontSize = 11.sp, lineHeight = 16.sp)
+
+            if (!isDriver && isLiveSearch) {
+                HorizontalDivider(color = MeetColors.borderSubtle)
+                Text(
+                    text = when {
+                        viewerCount.unavailable -> "Conteo de conductores temporalmente no disponible."
+                        !viewerFresh || viewerCount.count == null -> "Actualizando cuántos conductores ven tu solicitud…"
+                        viewerCount.count == 0 -> "Aún no hay conductores viendo tu solicitud."
+                        viewerCount.count == 1 -> "1 conductor está viendo tu solicitud ahora."
+                        else -> "${viewerCount.count} conductores están viendo tu solicitud ahora."
+                    },
+                    color = if (viewerFresh) MeetColors.neonGreen else MeetColors.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            HorizontalDivider(color = MeetColors.borderSubtle)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("EVENTOS CONFIRMADOS", color = MeetColors.textMuted, fontSize = 9.sp, fontWeight = FontWeight.Black)
+                val refreshedAt = timeline.refreshedAtEpochMs?.let { timestamp ->
+                    runCatching {
+                        java.time.Instant.ofEpochMilli(timestamp)
+                            .atZone(java.time.ZoneId.systemDefault())
+                            .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                    }.getOrNull()
+                }
+                if (refreshedAt != null) {
+                    Text("Consulta $refreshedAt", color = MeetColors.textMuted, fontSize = 9.sp)
+                }
+            }
+            when {
+                timeline.unavailable && timeline.events.isEmpty() -> Text(
+                    "La cronología no está disponible en este momento.",
+                    color = MeetColors.warning,
+                    fontSize = 10.sp,
+                )
+                timeline.events.isEmpty() -> Text(
+                    "Esperando los primeros eventos confirmados.",
+                    color = MeetColors.textMuted,
+                    fontSize = 10.sp,
+                )
+                else -> timeline.events.takeLast(5).asReversed().forEach { event ->
+                    val label = RideLifecycleGuide.eventLabel(event) ?: return@forEach
+                    val time = runCatching {
+                        java.time.Instant.parse(event.createdAt)
+                            .atZone(java.time.ZoneId.systemDefault())
+                            .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                    }.getOrNull()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(label, color = MeetColors.textSecondary, fontSize = 10.sp, modifier = Modifier.weight(1f))
+                        time?.let { Text(it, color = MeetColors.textMuted, fontSize = 9.sp) }
+                    }
+                }
+            }
+            if (timeline.unavailable && timeline.events.isNotEmpty()) {
+                Text(
+                    "No se pudo actualizar; estos son los últimos eventos recibidos.",
+                    color = MeetColors.warning,
+                    fontSize = 9.sp,
+                )
             }
         }
     }
@@ -5922,6 +7238,13 @@ fun ActiveRidePanel(
     val notificationPrincipal by viewModel.activePrincipal.collectAsState()
     val notificationOwner = remember(notificationPrincipal) { viewModel.currentUserId }
     val rideNotifications = remember(context, notificationOwner) { RideNotificationCoordinator(context, notificationOwner) }
+    val lifecycleTimeline by viewModel.rideLifecycleTimeline.collectAsState()
+    val requestViewerCount by viewModel.rideRequestViewerCount.collectAsState()
+
+    DisposableEffect(viewModel, ride.requestId) {
+        viewModel.startRideLifecycleTimeline(ride.requestId)
+        onDispose { viewModel.stopRideLifecycleTimeline(ride.requestId) }
+    }
 
     var chatInputText by remember { mutableStateOf("") }
     var showRatingDialog by remember { mutableStateOf(false) }
@@ -5943,7 +7266,11 @@ fun ActiveRidePanel(
     // ═══ Haptic feedback on ride state transitions ═══
     val haptic = LocalHapticFeedback.current
     var lastHapticState by remember(ride.requestId) { mutableStateOf(ride.serverState) }
-    LaunchedEffect(ride.requestId, ride.serverState) {
+    LaunchedEffect(ride.requestId, ride.serverState, ride.serverVersion) {
+        if (ride.serverVersion <= 0L) {
+            lastHapticState = ride.serverState
+            return@LaunchedEffect
+        }
         if (ride.serverState == lastHapticState) return@LaunchedEffect
         lastHapticState = ride.serverState
         val feedbackType = when (ride.serverState) {
@@ -5960,74 +7287,62 @@ fun ActiveRidePanel(
     }
 
     // ═══ Trigger heads-up pop-up notifications for ride offers ═══
-    var lastKnownOfferCount by remember(ride.requestId) { mutableStateOf(offers.size) }
-    LaunchedEffect(offers.size) {
-        if (!isDriver && offers.size > lastKnownOfferCount) {
-            val latestOffer = offers.lastOrNull { it.status == "PENDING" }
-            if (latestOffer != null) {
-                com.elysium369.meet.core.notification.ElysiumNotificationHub.showOfferReceivedPopUp(
-                    context = context,
-                    tripId = ride.requestId,
-                    driverName = latestOffer.driverName,
-                    priceCrc = latestOffer.counterPrice
-                )
-            }
-        }
-        lastKnownOfferCount = offers.size
+    // Notifications and tracking are driven by the authoritative Room projection only.
+    var lastObservedServerState by remember(ride.requestId, isDriver) {
+        mutableStateOf(ride.serverState)
     }
-
-    // ═══ Trigger instant heads-up notifications on state transitions ═══
-    LaunchedEffect(ride.requestId, ride.serverState, ride.status) {
-        val effectiveState = ride.serverState?.ifBlank { ride.status } ?: ride.status
+    LaunchedEffect(ride.requestId, ride.serverState, ride.serverVersion, isDriver) {
+        if (ride.serverVersion <= 0L) {
+            RideObservability.event(
+                "ride_authoritative_projection",
+                outcome = "PENDING",
+                requestId = ride.requestId,
+                detail = "local_pending",
+            )
+            return@LaunchedEffect
+        }
+        val effectiveState = ride.serverState?.takeIf(String::isNotBlank) ?: run {
+            RideObservability.event(
+                "ride_authoritative_projection",
+                outcome = "PENDING",
+                requestId = ride.requestId,
+                detail = "projection_stale",
+            )
+            return@LaunchedEffect
+        }
+        RideObservability.event(
+            "ride_authoritative_projection",
+            outcome = "SUCCEEDED",
+            requestId = ride.requestId,
+            count = ride.serverVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            detail = "server_projection",
+        )
+        if (ride.serverState != lastObservedServerState) {
+            lastObservedServerState = effectiveState
+            rideNotifications.notifyAuthoritativeRideState(
+                tripId = ride.requestId,
+                audience = if (isDriver) RideNotificationAudience.DRIVER else RideNotificationAudience.PASSENGER,
+                serverState = effectiveState,
+                serverVersion = ride.serverVersion,
+            )
+        } else {
+            RideObservability.event(
+                "notification_state_observed",
+                outcome = "SKIPPED",
+                requestId = ride.requestId,
+                detail = "local_projection",
+            )
+        }
         when (effectiveState) {
-            "ACCEPTED" -> {
-                val partyName = if (isDriver) "El pasajero" else (ride.assignedDriverName ?: "Tu conductor")
-                val price = ride.finalPrice ?: ride.priceOffer
-                com.elysium369.meet.core.notification.ElysiumNotificationHub.showOfferAcceptedPopUp(
-                    context = context,
-                    tripId = ride.requestId,
-                    partyName = partyName,
-                    priceCrc = price,
-                    isDriver = isDriver
-                )
-            }
-            "IN_PROGRESS" -> {
-                com.elysium369.meet.core.notification.ElysiumNotificationHub.showTripStartedPopUp(
-                    context = context,
-                    tripId = ride.requestId,
-                    destination = ride.destAddress
-                )
-                runCatching { RideLocationTrackingService.start(context, ride.requestId) }
-            }
-            "ARRIVED" -> {
-                if (!isDriver) {
-                    com.elysium369.meet.core.notification.ElysiumNotificationHub.showDriverArrivedPopUp(
-                        context = context,
-                        tripId = ride.requestId,
-                        pickupAddress = ride.pickupAddress
-                    )
-                }
-            }
+            // Driver location tracking is owned by the authenticated
+            // driver-assignment collector in ObdViewModel. This shared panel
+            // also renders for passengers and must never upload their GPS.
+            "IN_PROGRESS", "PASSENGER_ONBOARD" -> Unit
             "COMPLETED" -> {
-                val fare = "${ride.finalPrice ?: ride.priceOffer} ${ride.currency}"
-                com.elysium369.meet.core.notification.ElysiumNotificationHub.showTripCompletedPopUp(
-                    context = context,
-                    tripId = ride.requestId,
-                    totalFare = fare
-                )
                 runCatching { RideLocationTrackingService.stop(context) }
                 showCompletedSummary = true
             }
-            "CANCELLED" -> {
-                val cancelledBy = if (isDriver) "el pasajero" else "el conductor"
-                com.elysium369.meet.core.notification.ElysiumNotificationHub.showTripCancelledPopUp(
-                    context = context,
-                    tripId = ride.requestId,
-                    byWhom = cancelledBy,
-                    reason = ""
-                )
-                runCatching { RideLocationTrackingService.stop(context) }
-            }
+            "CANCELLED" -> runCatching { RideLocationTrackingService.stop(context) }
         }
     }
     var pendingActiveStops by remember(ride.requestId, ride.stopsJson) {
@@ -6571,6 +7886,15 @@ fun ActiveRidePanel(
             .background(MeetColors.backgroundDark)
             .verticalScroll(rememberScrollState())
     ) {
+        RideLifecycleGuideCard(
+            ride = ride,
+            isDriver = isDriver,
+            timeline = lifecycleTimeline.takeIf { it.requestId == ride.requestId }
+                ?: RideLifecycleTimelineState(requestId = ride.requestId),
+            viewerCount = requestViewerCount.takeIf { it.requestId == ride.requestId }
+                ?: RideRequestViewerCountState(requestId = ride.requestId),
+        )
+
         // Ride Status Header
         val statusColor = when (ride.status) {
             "PENDING_PUBLICATION" -> MeetColors.warning
@@ -6703,9 +8027,9 @@ fun ActiveRidePanel(
                         else -> "No confirmado"
                     }} · " +
                         if (ride.fareMode == RideFareMode.METERED_TIME_DISTANCE.name) {
-                            "Estimado actual: ${ride.estimatedFareMinor} CRC"
+                            "Estimado actual: ${if (ride.estimatedFareMinor > 0L) RideFarePresentation.formatMinor(ride.estimatedFareMinor, "CRC") else "Pendiente de validación"}"
                         } else {
-                            "Oferta aceptada: ${ride.finalPrice ?: ride.priceOffer} ${ride.currency}"
+                            "Oferta aceptada: ${RideFarePresentation.formatFinalOrOffer(ride.finalPriceMinor, ride.finalPrice, ride.priceOfferMinor, ride.priceOffer, ride.currency)}"
                         },
                     color = MeetColors.neonGreen,
                     fontSize = 11.sp,
@@ -7754,7 +9078,7 @@ fun ActiveRidePanel(
                         if (ride.fareMode == RideFareMode.METERED_TIME_DISTANCE.name) "Tiempo + Distancia" else "Pon tu precio"
                     )
                     Text(
-                        "${ride.currency} ${ride.finalPrice ?: ride.priceOffer}",
+                        RideFarePresentation.formatFinalOrOffer(ride.finalPriceMinor, ride.finalPrice, ride.priceOfferMinor, ride.priceOffer, ride.currency),
                         color = MeetColors.neonGreen,
                         fontWeight = FontWeight.Black,
                         fontSize = 22.sp,
@@ -7762,7 +9086,7 @@ fun ActiveRidePanel(
                         textAlign = TextAlign.Center,
                     )
                     if (ride.tipAmountMinor != null && ride.tipAmountMinor > 0) {
-                        ReceiptRow("Propina", "+${ride.currency} ${ride.tipAmountMinor}")
+                        ReceiptRow("Propina", "+${RideFarePresentation.formatMinor(ride.tipAmountMinor, ride.currency)}")
                     }
                 }
             }
@@ -7986,11 +9310,13 @@ fun ActiveRidePanel(
                         }
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("💰", fontSize = 20.sp)
-                            val fareText = if (ride.currency == "USD") {
-                                "$${(ride.finalPrice ?: ride.priceOffer).toInt()}"
-                            } else {
-                                "${CoreMoney.ofCrc((ride.finalPriceMinor ?: ride.priceOfferMinor)).formatted()} CRC"
-                            }
+                            val fareText = RideFarePresentation.formatFinalOrOffer(
+                                ride.finalPriceMinor,
+                                ride.finalPrice,
+                                ride.priceOfferMinor,
+                                ride.priceOffer,
+                                ride.currency,
+                            )
                             Text(
                                 fareText,
                                 color = MeetColors.neonGreen,
@@ -8504,8 +9830,14 @@ fun PassengerLiveOffersPanel(
     var trustedDriverMessage by remember(ride.requestId) { mutableStateOf<String?>(null) }
     var trustedDriversLoading by remember(ride.requestId) { mutableStateOf(true) }
     var driverRejectionCount by remember(ride.requestId) { mutableIntStateOf(0) }
-    var stagedPrice by remember(ride.priceOffer) { mutableDoubleStateOf(ride.priceOffer) }
-    val hasPriceChanged = stagedPrice != ride.priceOffer
+    val canAdjustFare = ride.fareMode == RideFareMode.OPEN_BID.name
+    val requestedFareMinor = remember(ride.priceOfferMinor, ride.priceOffer, ride.currency) {
+        RideFarePresentation.storedFareMinor(ride.priceOfferMinor, ride.priceOffer, ride.currency) ?: 0L
+    }
+    var stagedPriceMinor by remember(ride.requestId, requestedFareMinor, ride.currency) {
+        mutableLongStateOf(requestedFareMinor)
+    }
+    val hasPriceChanged = canAdjustFare && stagedPriceMinor > 0L && stagedPriceMinor != requestedFareMinor
     val pendingOffers = remember(offers) { offers.filter { it.status == "PENDING" } }
     val elapsedMs = System.currentTimeMillis() - ride.createdAt
     val elapsedMins = (elapsedMs / (1000 * 60)).toInt()
@@ -8532,7 +9864,7 @@ fun PassengerLiveOffersPanel(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Current Bid Display Card with +/- stepper
+        // Current offer controls are available only for the passenger's OPEN_BID mode.
         Card(
             colors = CardDefaults.cardColors(containerColor = MeetColors.backgroundDeep),
             border = BorderStroke(1.dp, if (hasPriceChanged) MeetColors.neonGreen else MeetColors.borderSubtle),
@@ -8543,101 +9875,89 @@ fun PassengerLiveOffersPanel(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = if (hasPriceChanged) "Nueva Oferta Propuesta (Pulsa Confirmar)" else "Tu Oferta Actual",
-                    color = if (hasPriceChanged) MeetColors.neonGreen else MeetColors.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                // Elysium Vanguard fare stepper
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = {
-                            val priceMinor = stagedPrice.toLong()
-                            val adjusted = RideFareBidPolicy.adjustMinor(priceMinor, ride.currency, -1)
-                            stagedPrice = adjusted.toDouble()
-                        },
-                        modifier = Modifier.background(MeetColors.borderSubtle, CircleShape)
-                    ) {
-                        Text("-", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    }
-
+                if (canAdjustFare) {
                     Text(
-                        text = if (ride.currency == "USD") {
-                            "$${stagedPrice.toInt()}"
-                        } else {
-                            "${CoreMoney.ofCrc(stagedPrice.toLong()).formatted()} CRC"
-                        },
-                        color = if (hasPriceChanged) MeetColors.neonGreen else Color.White,
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Black
+                        text = if (hasPriceChanged) "Nueva oferta propuesta · confirma para publicar" else "Tu oferta actual",
+                        color = if (hasPriceChanged) MeetColors.neonGreen else MeetColors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
                     )
 
-                    IconButton(
-                        onClick = {
-                            val priceMinor = stagedPrice.toLong()
-                            val adjusted = RideFareBidPolicy.adjustMinor(priceMinor, ride.currency, 1)
-                            stagedPrice = adjusted.toDouble()
-                        },
-                        modifier = Modifier.background(MeetColors.borderSubtle, CircleShape)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("+", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        IconButton(
+                            onClick = { stagedPriceMinor = RideFareBidPolicy.adjustMinor(stagedPriceMinor, ride.currency, -1) },
+                            modifier = Modifier.background(MeetColors.borderSubtle, CircleShape),
+                        ) { Text("-", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+
+                        Text(
+                            RideFarePresentation.formatMinor(stagedPriceMinor, ride.currency),
+                            color = if (hasPriceChanged) MeetColors.neonGreen else Color.White,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+
+                        IconButton(
+                            onClick = { stagedPriceMinor = RideFareBidPolicy.adjustMinor(stagedPriceMinor, ride.currency, 1) },
+                            modifier = Modifier.background(MeetColors.borderSubtle, CircleShape),
+                        ) { Text("+", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Text(
-                    text = "⚡ Incrementar tarifa rápidamente:",
-                    color = MeetColors.textPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    listOf(300.0, 900.0, 1500.0).forEach { amount ->
-                        val label = if (ride.currency == "USD") "+$${(amount / 500).toInt()}" else "+${CoreMoney.ofCrc(amount.toLong()).formatted()}"
-                        val valToAdd = if (ride.currency == "USD") amount / 500.0 else amount
-                        Button(
-                            onClick = { stagedPrice = stagedPrice + valToAdd },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MeetColors.cardBackground,
-                                contentColor = MeetColors.cyberCyan
-                            ),
-                            border = BorderStroke(1.dp, MeetColors.cyberCyan.copy(alpha = 0.3f)),
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(label, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("Ajusta tu oferta para atraer más choferes:", color = MeetColors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        val offsetsMinor = if (ride.currency == "USD") listOf(100L, 300L, 500L) else listOf(300L, 900L, 1_500L)
+                        offsetsMinor.forEach { offsetMinor ->
+                            val incremented = RideFareBidPolicy.normalizeMinor(stagedPriceMinor + offsetMinor, ride.currency)
+                            Button(
+                                onClick = { stagedPriceMinor = incremented },
+                                colors = ButtonDefaults.buttonColors(containerColor = MeetColors.cardBackground, contentColor = MeetColors.cyberCyan),
+                                border = BorderStroke(1.dp, MeetColors.cyberCyan.copy(alpha = 0.3f)),
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 5.dp, vertical = 8.dp),
+                            ) {
+                                Text("+${RideFarePresentation.formatMinor(offsetMinor, ride.currency)}", fontWeight = FontWeight.Bold, fontSize = 10.sp, maxLines = 1)
+                            }
                         }
                     }
-                }
 
-                if (hasPriceChanged) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Button(
-                        onClick = {
-                            viewModel.publishRidePriceIncrease(ride.requestId, stagedPrice)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MeetColors.neonGreen),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text(
-                            text = "⚡ CONFIRMAR AUMENTO · ${if (ride.currency == "USD") "$${stagedPrice.toInt()}" else "${CoreMoney.ofCrc(stagedPrice.toLong()).formatted()} CRC"}",
-                            color = Color.Black,
-                            fontWeight = FontWeight.Black,
-                            fontSize = 13.sp
-                        )
+                    if (hasPriceChanged) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Button(
+                            onClick = {
+                                RideFarePresentation.majorUnitsFromMinor(stagedPriceMinor, ride.currency)?.let {
+                                    viewModel.publishRidePriceIncrease(ride.requestId, it)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MeetColors.neonGreen),
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                "⚡ CONFIRMAR AUMENTO · ${RideFarePresentation.formatMinor(stagedPriceMinor, ride.currency)}",
+                                color = Color.Black,
+                                fontWeight = FontWeight.Black,
+                                fontSize = 13.sp,
+                            )
+                        }
                     }
+                } else {
+                    Text("Tiempo + Distancia", color = MeetColors.cyberCyan, fontWeight = FontWeight.Black, fontSize = 12.sp)
+                    Text(
+                        if (ride.estimatedFareMinor > 0L) {
+                            "Estimado actual: ${RideFarePresentation.formatMinor(ride.estimatedFareMinor, "CRC")}"
+                        } else {
+                            "Estimado: Pendiente de validación"
+                        },
+                        color = Color.White,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                    Text("Esta modalidad se liquida con el tiempo y la distancia reales; la oferta no se modifica manualmente.", color = MeetColors.textMuted, fontSize = 11.sp)
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -8827,7 +10147,7 @@ fun PassengerLiveOffersPanel(
                                         Text(text = offer.vehicleDescription, color = MeetColors.textSecondary, fontSize = 12.sp)
                                     }
                                     Column(horizontalAlignment = Alignment.End) {
-                                        Text(text = "${offer.counterPrice.toInt()} ${offer.currency}", fontWeight = FontWeight.Black, color = MeetColors.neonGreen, fontSize = 18.sp)
+                                        Text(text = RideFarePresentation.formatStoredFare(offer.counterPriceMinor, offer.counterPrice, offer.currency), fontWeight = FontWeight.Black, color = MeetColors.neonGreen, fontSize = 18.sp)
                                         Text(text = "Llega en: ${offer.estimatedArrivalMin} min", color = MeetColors.cyberCyan, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                                     }
                                 }
@@ -8981,7 +10301,7 @@ fun DriverNegotiationPanel(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Tu tarifa propuesta:", color = MeetColors.textSecondary, fontSize = 13.sp)
-                        Text("${myOffer.counterPrice.toInt()} ${myOffer.currency}", color = MeetColors.neonGreen, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(RideFarePresentation.formatStoredFare(myOffer.counterPriceMinor, myOffer.counterPrice, myOffer.currency), color = MeetColors.neonGreen, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     }
 
                     Row(
@@ -9016,7 +10336,25 @@ fun DriverNegotiationPanel(
         }
     } else {
         // Driver has not made an offer yet, show the auction bidding UI
-        var counterPrice by remember { mutableDoubleStateOf(ride.priceOffer) }
+        val isOpenBid = ride.fareMode == RideFareMode.OPEN_BID.name
+        val requestedFareMinor = RideFarePresentation.storedFareMinor(
+            ride.priceOfferMinor,
+            ride.priceOffer,
+            ride.currency,
+        )
+        val requestedFareText = requestedFareMinor?.let {
+            RideFarePresentation.formatMinor(it, ride.currency)
+        } ?: "Importe no disponible"
+        val driverEarnings = requestedFareMinor?.let {
+            RideFarePresentation.estimateDriverEarnings(it, ride.currency)
+        }
+        var counterPrice by remember(ride.requestId, ride.priceOfferMinor, ride.currency) {
+            mutableDoubleStateOf(
+                RideFarePresentation.majorUnitsFromMinor(ride.priceOfferMinor, ride.currency)
+                    ?: ride.priceOffer,
+            )
+        }
+        val counterPriceMinor = RideFarePresentation.minorFromMajor(counterPrice, ride.currency)
         var selectedEta by remember { mutableIntStateOf(10) }
         var driverMsg by remember { mutableStateOf("") }
 
@@ -9070,14 +10408,18 @@ fun DriverNegotiationPanel(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(text = distanceText, color = MeetColors.cyberCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Tarifa propuesta por cliente: ${ride.priceOffer.toInt()} ${ride.currency}",
+                        text = if (isOpenBid) "Oferta total del pasajero: $requestedFareText" else "Total estimado · tiempo + distancia: $requestedFareText",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp
                     )
+                    if (!isOpenBid) {
+                        Text("El importe final se liquida con tiempo y distancia reales; aquí no se negocia una tarifa fija.", color = MeetColors.textMuted, fontSize = 10.sp)
+                    }
                 }
             }
 
+            if (isOpenBid) {
             // Price negotiation
             Text(
                 text = "Determina tu Tarifa:",
@@ -9100,8 +10442,12 @@ fun DriverNegotiationPanel(
                 ) {
                     IconButton(
                         onClick = {
-                            val step = if (ride.currency == "USD") 1.0 else 500.0
-                            if (counterPrice > step) counterPrice -= step
+                            val adjusted = counterPriceMinor?.let {
+                                RideFareBidPolicy.adjustMinor(it, ride.currency, -1)
+                            }
+                            adjusted?.let {
+                                counterPrice = RideFarePresentation.majorUnitsFromMinor(it, ride.currency) ?: counterPrice
+                            }
                         },
                         modifier = Modifier.background(MeetColors.borderSubtle, CircleShape)
                     ) {
@@ -9109,7 +10455,10 @@ fun DriverNegotiationPanel(
                     }
 
                     Text(
-                        text = "${counterPrice.toInt()} ${ride.currency}",
+                        text = RideFarePresentation.formatMinor(
+                            RideFarePresentation.minorFromMajor(counterPrice, ride.currency) ?: 0L,
+                            ride.currency,
+                        ),
                         color = MeetColors.neonGreen,
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Black
@@ -9117,8 +10466,12 @@ fun DriverNegotiationPanel(
 
                     IconButton(
                         onClick = {
-                            val step = if (ride.currency == "USD") 1.0 else 500.0
-                            counterPrice += step
+                            val adjusted = counterPriceMinor?.let {
+                                RideFareBidPolicy.adjustMinor(it, ride.currency, 1)
+                            }
+                            adjusted?.let {
+                                counterPrice = RideFarePresentation.majorUnitsFromMinor(it, ride.currency) ?: counterPrice
+                            }
                         },
                         modifier = Modifier.background(MeetColors.borderSubtle, CircleShape)
                     ) {
@@ -9132,17 +10485,16 @@ fun DriverNegotiationPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                val offsets = if (ride.currency == "USD") listOf(0.0, 1.0, 2.0, 4.0) else listOf(0.0, 500.0, 1000.0, 2000.0)
-                offsets.forEach { offset ->
-                    val total = ride.priceOffer + offset
-                    val label = if (offset == 0.0) "Aceptar" else {
-                        if (ride.currency == "USD") "+$${offset.toInt()}" else "+${CoreMoney.ofCrc(offset.toLong()).formatted()}"
-                    }
+                val offsetsMinor = if (ride.currency == "USD") listOf(0L, 100L, 200L, 400L) else listOf(0L, 300L, 600L, 1_200L)
+                offsetsMinor.forEach { offsetMinor ->
+                    val totalMinor = RideFareBidPolicy.normalizeMinor((requestedFareMinor ?: 0L) + offsetMinor, ride.currency)
+                    val totalMajor = RideFarePresentation.majorUnitsFromMinor(totalMinor, ride.currency) ?: counterPrice
+                    val label = if (offsetMinor == 0L) "Aceptar" else "+${RideFarePresentation.formatMinor(offsetMinor, ride.currency)}"
                     Button(
-                        onClick = { counterPrice = total },
+                        onClick = { counterPrice = totalMajor },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (counterPrice == total) MeetColors.cyberCyan else MeetColors.cardBackground,
-                            contentColor = if (counterPrice == total) Color.Black else Color.White
+                            containerColor = if (counterPriceMinor == totalMinor) MeetColors.cyberCyan else MeetColors.cardBackground,
+                            contentColor = if (counterPriceMinor == totalMinor) Color.Black else Color.White
                         ),
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(8.dp)
@@ -9193,6 +10545,24 @@ fun DriverNegotiationPanel(
                     unfocusedBorderColor = MeetColors.borderSubtle
                 )
             )
+            } else {
+                driverEarnings?.let { estimate ->
+                    Surface(
+                        color = MeetColors.neonGreen.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, MeetColors.neonGreen.copy(alpha = 0.4f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Ingreso estimado tras comisión", color = MeetColors.neonGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(RideFarePresentation.formatMinor(estimate.netAfterPlatformCommissionMinor, ride.currency), color = MeetColors.neonGreen, fontWeight = FontWeight.Black)
+                            }
+                            Text("Comisión estimada 5%; antes de combustible y otros costos. El servidor calcula el total final.", color = MeetColors.textMuted, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
 
             // Submit offer button
             Button(
@@ -9218,27 +10588,36 @@ fun DriverNegotiationPanel(
                         ).show()
                         return@Button
                     }
-                    viewModel.makeRideOffer(
-                        requestId = ride.requestId,
-                        driverId = verifiedDriver.driverId,
-                        driverName = verifiedDriver.fullName,
-                        driverPhone = verifiedDriver.phone,
-                        driverRating = 0.0,
-                        driverTotalTrips = 0,
-                        vehicleDesc = "${verifiedDriver.vehicleMake} ${verifiedDriver.vehicleModel} ${verifiedDriver.vehicleYear} (${verifiedDriver.vehicleColor}) [${verifiedDriver.vehiclePlate}]",
-                        counterPrice = counterPrice,
-                        currency = ride.currency,
-                        estArrivalMin = selectedEta,
-                        driverLat = gps.latitude,
-                        driverLng = gps.longitude,
-                        message = driverMsg.takeIf { it.isNotBlank() }
-                    )
+                    if (isOpenBid) {
+                        viewModel.makeRideOffer(
+                            requestId = ride.requestId,
+                            driverId = verifiedDriver.driverId,
+                            driverName = verifiedDriver.fullName,
+                            driverPhone = verifiedDriver.phone,
+                            driverRating = 0.0,
+                            driverTotalTrips = 0,
+                            vehicleDesc = "${verifiedDriver.vehicleMake} ${verifiedDriver.vehicleModel} ${verifiedDriver.vehicleYear} (${verifiedDriver.vehicleColor}) [${verifiedDriver.vehiclePlate}]",
+                            counterPrice = counterPrice,
+                            currency = ride.currency,
+                            estArrivalMin = selectedEta,
+                            driverLat = gps.latitude,
+                            driverLng = gps.longitude,
+                            message = driverMsg.takeIf { it.isNotBlank() }
+                        )
+                    } else {
+                        viewModel.claimRideFirstCome(ride.requestId)
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = MeetColors.neonGreen, contentColor = Color.Black),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text("🚀 ENVIAR TARIFACIÓN", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                Text(
+                    if (isOpenBid) "🚀 ENVIAR CONTRAOFERTA · ${counterPriceMinor?.let { RideFarePresentation.formatMinor(it, ride.currency) } ?: "Importe no disponible"}"
+                    else "ACEPTAR SERVICIO · $requestedFareText estimados",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 15.sp,
+                )
             }
         }
     }
@@ -9664,7 +11043,7 @@ fun LiveRideMetrics(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                "₡ ${ride.priceOffer.toInt()} ${ride.currency}",
+                                RideFarePresentation.formatStoredFare(ride.priceOfferMinor, ride.priceOffer, ride.currency),
                                 color = Color(0xFFFFD54F),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Black

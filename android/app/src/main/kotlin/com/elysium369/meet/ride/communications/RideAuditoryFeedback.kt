@@ -3,8 +3,8 @@ package com.elysium369.meet.ride.communications
 import android.content.Context
 import android.media.AudioManager
 import android.media.ToneGenerator
-import android.util.Log
 import com.elysium369.meet.core.audio.VoiceFeedbackManager
+import com.elysium369.meet.ride.observability.RideObservability
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -78,8 +78,12 @@ open class RideAuditoryFeedback @Inject constructor(
             val toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 85)
             toneGenerator.startTone(toneType, durationMs)
             toneGenerator.release()
-        }.onFailure { error ->
-            Log.w(tag, "Audio tone could not be played: ${error.message}")
+        }.onFailure {
+            RideObservability.event(
+                "ride_voice_feedback",
+                outcome = "FAILED",
+                detail = "audio_playback_failed",
+            )
         }
     }
 }

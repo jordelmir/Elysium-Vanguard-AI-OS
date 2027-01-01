@@ -263,7 +263,7 @@ import com.elysium369.meet.safety.science.data.*
         SciCaseEntity::class,
         SciCaseItemEntity::class,
     ],
-    version = 91,
+    version = 92,
     exportSchema = true
 )
 @TypeConverters(Converters::class)

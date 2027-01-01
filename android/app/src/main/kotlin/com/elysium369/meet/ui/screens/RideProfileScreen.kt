@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import com.elysium369.meet.data.local.entities.RideRequestEntity
+import com.elysium369.meet.ride.domain.RideFarePresentation
 import com.elysium369.meet.ride.domain.RideProfileAnalytics
 import com.elysium369.meet.ride.domain.RideProfileSummary
 import com.elysium369.meet.ride.domain.RideDriverVehicleSummary
@@ -731,7 +732,7 @@ internal fun RideHistoryPanel(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "${ride.finalPrice ?: ride.priceOffer} ${ride.currency} · ${String.format(currentLocale, "%.1f km", ride.estimatedDistanceKm)}",
+                            "${RideFarePresentation.formatFinalOrOffer(ride.finalPriceMinor, ride.finalPrice, ride.priceOfferMinor, ride.priceOffer, ride.currency)} · ${String.format(currentLocale, "%.1f km", ride.estimatedDistanceKm)}",
                             color = MeetColors.textSecondary,
                             fontSize = 10.sp,
                         )

@@ -442,7 +442,9 @@ data class RideOfferEntity(
     val driverLongitude: Double,
     val message: String? = null,
     val status: String,                  // PENDING, ACCEPTED, REJECTED
-    val createdAt: Long
+    val createdAt: Long,
+    @androidx.room.ColumnInfo(defaultValue = "0")
+    val serverProjectionConfirmed: Boolean = false,
 )
 
 @Entity(
